@@ -4,6 +4,7 @@
   "description": "OpenBooks — a basic QuickBooks-style double-entry accounting app with QuickBooks data import, user roles and company setup",
   "type": "module",
   "private": true,
+  "license": "MIT",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",

@@ -486,3 +486,7 @@ Every `/api/reports/*` endpoint also accepts `format=csv` to download the report
 (including `trial-balance` and `general-ledger`).
 
 `GET /api/meta` also returns `paymentMethods` (`check`, `cash`, `card`, `bank_transfer`, `other`).
+
+## License
+
+[MIT](LICENSE) © 2026 Terrawire — free to use, modify, distribute and self-host.
