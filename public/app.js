@@ -15,16 +15,18 @@ const state = {
 };
 
 const ROLE_BADGE = { admin: 'purple', accountant: 'blue', bookkeeper: 'green', viewer: 'grey' };
-const ALL_TABS = ['dashboard', 'accounts', 'journal', 'customers', 'vendors', 'items', 'invoices', 'bills', 'payments', 'reports', 'import', 'users', 'settings'];
+const ALL_TABS = ['dashboard', 'accounts', 'journal', 'customers', 'vendors', 'items', 'invoices', 'bills', 'payments', 'reconcile', 'reports', 'import', 'audit', 'users', 'settings'];
 
 function isAdmin() { return state.user?.role === 'admin'; }
+function canWrite() { return !!state.user && state.user.role !== 'viewer'; }
 function roleInfo(role) { return (state.meta?.roles || []).find((r) => r.value === role); }
 function roleLabel(role) { return roleInfo(role)?.label || role; }
 function canAccessTab(tab) {
   if (!state.user) return false;
   if (tab === 'users') return isAdmin();
+  if (tab === 'audit') return state.user.role === 'admin' || state.user.role === 'accountant';
   if (tab === 'settings') return state.user.role === 'admin' || state.user.role === 'accountant';
-  return ALL_TABS.includes(tab) && tab !== 'users' && tab !== 'settings';
+  return ALL_TABS.includes(tab);
 }
 function syncNavForRole() {
   $$('#nav button').forEach((b) => { b.hidden = !canAccessTab(b.dataset.tab); });
@@ -183,7 +185,9 @@ async function showTab(tab) {
     else if (tab === 'bills') await renderBills(view);
     else if (tab === 'payments') await renderPayments(view);
     else if (tab === 'reports') await renderReports(view);
+    else if (tab === 'reconcile') await renderReconcile(view);
     else if (tab === 'import') await renderImport(view);
+    else if (tab === 'audit') await renderAudit(view);
     else if (tab === 'users') await renderUsers(view);
     else if (tab === 'settings') await renderSettings(view);
   } catch (err) {
@@ -524,14 +528,44 @@ function renderEntryList(entries) {
     box.innerHTML = '<div class="empty">No journal entries yet.</div>';
     return;
   }
-  box.innerHTML = entries.map((e) => `
-    <details class="entry">
+  box.innerHTML = entries.map((e) => {
+    const isReversal = !!e.reversesEntryId;
+    const isVoided = !!e.voidedAt;
+    const isManual = !e.source || e.source === 'manual';
+    const badges = [
+      isVoided ? '<span class="badge red">Voided</span>' : '',
+      isReversal ? '<span class="badge amber">Reversal</span>' : '',
+      e.source && e.source !== 'manual' && e.source !== 'reversal' ? `<span class="badge grey">${esc(entrySourceLabel(e.source))}</span>` : '',
+    ].join('');
+    let actions = '';
+    if (isManual && !isVoided && !isReversal) {
+      actions = canWrite()
+        ? `<div class="entry-actions">
+            <button class="btn ghost small" data-void-entry="${e.id}" data-entry-no="${e.entryNo}">Void entry</button>
+            <button class="btn danger small" data-del-entry="${e.id}" data-entry-no="${e.entryNo}">Delete entry</button>
+          </div>`
+        : '<div class="entry-actions"><span class="muted small">Read-only role — entry actions are hidden.</span></div>';
+    } else if (isVoided) {
+      actions = `<div class="entry-actions">
+        <span class="muted small">Voided${e.reversalEntryNo ? ` — reversed by journal entry #${e.reversalEntryNo}` : ''}. Both entries stay in the ledger; this entry can no longer be edited or deleted.</span>
+      </div>`;
+    } else if (isReversal) {
+      actions = `<div class="entry-actions">
+        <span class="muted small">Reversal of journal entry ${e.reversesEntryNo ? `#${e.reversesEntryNo}` : ''} — posts the opposite debits and credits. Reversal entries cannot be voided or deleted.</span>
+      </div>`;
+    } else {
+      actions = `<div class="entry-actions">
+        <span class="muted small">Auto-posted by ${esc(entrySourceLabel(e.source).toLowerCase())} ${esc(e.reference || '')} — to remove this entry, delete that document on its own tab.</span>
+      </div>`;
+    }
+    return `
+    <details class="entry ${isVoided ? 'voided' : ''}">
       <summary>
         <span class="entry-date">${esc(e.date)}</span>
         <span class="entry-no">#${e.entryNo}</span>
         <span class="entry-memo">${esc(e.memo || 'No memo')}</span>
         <span class="entry-ref">${esc(e.reference || '')}</span>
-        ${e.source && e.source !== 'manual' ? `<span class="badge grey">${esc(entrySourceLabel(e.source))}</span>` : ''}
+        ${badges}
         <span class="entry-amount num">${money(e.total)}</span>
       </summary>
       <div class="entry-body">
@@ -549,16 +583,22 @@ function renderEntryList(entries) {
               </tr>`).join('')}
           </tbody>
         </table>
-        ${!e.source || e.source === 'manual' ? `
-          <div class="entry-actions">
-            <button class="btn danger small" data-del-entry="${e.id}" data-entry-no="${e.entryNo}">Delete entry</button>
-          </div>`
-          : `
-          <div class="entry-actions">
-            <span class="muted small">Auto-posted by ${esc(entrySourceLabel(e.source).toLowerCase())} ${esc(e.reference || '')} — to remove this entry, delete that document on its own tab.</span>
-          </div>`}
+        ${actions}
       </div>
-    </details>`).join('');
+    </details>`;
+  }).join('');
+
+  const refreshEntries = async (accountsChanged = false) => {
+    if (accountsChanged) await loadAccounts();
+    const { entries: fresh } = await api('/api/journal');
+    const listBox = $('#je-list');
+    if (listBox) {
+      const card = listBox.closest('.card');
+      const count = card?.querySelector('.card-head .muted.small');
+      if (count) count.textContent = `${fresh.length} total`;
+    }
+    renderEntryList(fresh);
+  };
 
   $$('[data-del-entry]', box).forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -566,9 +606,20 @@ function renderEntryList(entries) {
       try {
         await api(`/api/journal/${btn.dataset.delEntry}`, { method: 'DELETE' });
         toast('Journal entry deleted', 'success');
-        await loadAccounts();
-        const { entries } = await api('/api/journal');
-        renderEntryList(entries);
+        await refreshEntries(true);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  $$('[data-void-entry]', box).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!confirm(`Void journal entry #${btn.dataset.entryNo}? A reversing entry dated today will be posted; both entries stay in the ledger.`)) return;
+      try {
+        const res = await api(`/api/journal/${btn.dataset.voidEntry}/void`, { method: 'POST' });
+        toast(`Entry #${res.voidedEntry.entryNo} voided — reversal entry #${res.reversalEntry.entryNo} posted`, 'success');
+        await refreshEntries(false);
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -691,6 +742,13 @@ async function renderJournal(view) {
       updateJeTotals();
     }
   });
+
+  if (!canWrite()) {
+    const formCard = $('#je-form')?.closest('.card');
+    if (formCard) formCard.remove();
+    const headSub = document.querySelector('#view .page-head .sub');
+    if (headSub) headSub.textContent = 'Posted journal entries (read-only role)';
+  }
 }
 
 // ----------------------------------------------------------------- reports
@@ -1780,7 +1838,21 @@ async function renderSettings(view) {
           </table>
         </div>
       </div>
-    </div>`;
+    </div>
+    ${isAdmin() ? `
+    <div class="card" style="margin-top:20px">
+      <div class="card-head">
+        <h3>Backup &amp; restore</h3>
+        <span class="badge purple">Admin only</span>
+      </div>
+      <p class="muted small">Download a complete JSON backup of the company profile, books, users and audit log — or restore an earlier backup. Restoring replaces <strong>all</strong> current books, users and settings, then signs you back in as the restored administrator.</p>
+      <div class="backup-actions">
+        <a class="btn" href="/api/backup/export" download id="backup-download">Download backup (.json)</a>
+        <label class="btn ghost backup-upload">Restore from backup…
+          <input type="file" id="backup-file" accept=".json,application/json" hidden>
+        </label>
+      </div>
+    </div>` : ''}`;
 
   $('#settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1810,6 +1882,40 @@ async function renderSettings(view) {
 
   renderTermsRows();
   renderTaxRows();
+
+  const backupInput = $('#backup-file');
+  if (backupInput) {
+    backupInput.addEventListener('change', async () => {
+      const file = backupInput.files?.[0];
+      backupInput.value = '';
+      if (!file) return;
+      let backup;
+      try {
+        backup = JSON.parse(await file.text());
+      } catch {
+        toast(`Could not read "${file.name}" — not a valid JSON backup`, 'error');
+        return;
+      }
+      if (!confirm(`Restore backup "${file.name}"?\n\nThis replaces ALL current books, users and settings with the backup. You will be signed back in as the restored administrator.`)) return;
+      try {
+        const res = await api('/api/backup/restore', { method: 'POST', body: { backup, confirm: true } });
+        state.user = res.user;
+        state.hasUsers = true;
+        if (res.restored?.company) {
+          state.company = res.restored.company;
+          renderCompanyName();
+        }
+        renderUserBox();
+        syncNavForRole();
+        resetClientCaches();
+        const c = res.restored?.counts || {};
+        toast(`Backup restored — ${plural(c.customers || 0, 'customer')}, ${plural(c.journal_entries || 0, 'journal entry').replace('entrys', 'entries')}`, 'success');
+        await showTab('dashboard');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  }
 }
 
 // ============================================================ SP3: transactions
@@ -1832,6 +1938,7 @@ const ENTRY_SOURCE_LABELS = {
   bill: 'Bill',
   payment: 'Payment',
   bill_payment: 'Bill payment',
+  reversal: 'Reversal',
 };
 
 function entrySourceLabel(source) {
@@ -4899,6 +5006,301 @@ async function removeUser(id) {
 function bindUserDialogs() {
   $('#user-form').addEventListener('submit', submitUserForm);
   $('#user-role').addEventListener('change', updateRoleHint);
+}
+
+// ================================================= SP6: bank reconciliation UI
+const AUDIT_ACTION_BADGE = {
+  setup: 'purple', restore: 'amber', reconcile: 'green', import: 'blue', apply: 'blue',
+  login: 'grey', logout: 'grey', change_password: 'amber', update: 'blue', create: 'green',
+  delete: 'red', void: 'red',
+};
+
+let reconcileState = {
+  selected: new Set(),
+  preview: null,
+  history: [],
+  form: { accountId: '', statementDate: todayIso(), statementBalance: '' },
+  error: '',
+  busy: false,
+};
+
+function reconcileTotals() {
+  const p = reconcileState.preview;
+  if (!p) return null;
+  let selectedTotal = 0;
+  let selectedCount = 0;
+  for (const line of p.lines) {
+    line.selected = reconcileState.selected.has(line.id);
+    if (line.selected) {
+      selectedTotal += line.effect;
+      selectedCount += 1;
+    }
+  }
+  const clearedBalance = p.beginningBalance + selectedTotal;
+  const difference = p.statementBalance - clearedBalance;
+  return {
+    selectedTotal,
+    selectedCount,
+    clearedBalance,
+    difference,
+    balanced: difference === 0,
+    outstandingTotal: p.bookBalance - clearedBalance,
+  };
+}
+
+function updateReconcileSummary(view) {
+  const p = reconcileState.preview;
+  if (!p) return;
+  const t = reconcileTotals();
+  const set = (sel, text) => { const el = $(sel, view); if (el) el.textContent = text; };
+  set('#recon-selected', money(t.selectedTotal));
+  set('#recon-cleared', money(t.clearedBalance));
+  set('#recon-outstanding', money(t.outstandingTotal));
+  const badge = $('#recon-diff-badge', view);
+  if (badge) {
+    badge.className = `badge ${t.balanced ? 'green' : 'red'}`;
+    badge.textContent = t.balanced ? 'Balanced' : `Off by ${money(Math.abs(t.difference))}`;
+  }
+  set('#recon-actions-hint', `${t.selectedCount} of ${p.lines.length} uncleared items selected`);
+  const hint = $('#recon-hint', view);
+  if (hint && canWrite()) {
+    hint.textContent = t.balanced
+      ? 'Cleared balance matches the statement ending balance. Click Complete reconciliation to record it.'
+      : 'Tick the transactions that appear on the bank statement. The reconciliation can be completed when the cleared balance equals the statement ending balance.';
+  }
+  const btn = $('#recon-complete', view);
+  if (btn) btn.disabled = !t.balanced || reconcileState.busy;
+  $$('[data-recon-line]', view).forEach((cb) => {
+    const row = cb.closest('tr');
+    if (row) row.classList.toggle('recon-selected', cb.checked);
+  });
+}
+
+function reconcilePreviewHtml(p, writable) {
+  const t = reconcileTotals();
+  const rows = p.lines.length
+    ? p.lines.map((l) => `<tr class="${l.selected ? 'recon-selected' : ''}">
+        <td><input type="checkbox" data-recon-line="${l.id}" ${l.selected ? 'checked' : ''} ${writable ? '' : 'disabled'} aria-label="Clear line ${l.id}"></td>
+        <td class="mono">${esc(l.date)}</td>
+        <td class="muted">#${l.entryNo}</td>
+        <td><strong>${esc(l.memo || l.description || '(no memo)')}</strong>${l.reference ? ` <span class="muted small">· ${esc(l.reference)}</span>` : ''}${l.voided ? ' <span class="badge red">Voided</span>' : ''}</td>
+        <td class="num">${l.debit ? money(l.debit) : ''}</td>
+        <td class="num">${l.credit ? money(l.credit) : ''}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="6" class="empty">All bank transactions up to this statement date are already cleared.</td></tr>';
+  return `<div class="card recon-preview" id="recon-preview">
+    <div class="card-head">
+      <h3>${esc(p.account.number)} · ${esc(p.account.name)} — statement ${esc(p.statementDate)}</h3>
+      <span class="badge ${t.balanced ? 'green' : 'red'}" id="recon-diff-badge">${t.balanced ? 'Balanced' : `Off by ${money(Math.abs(t.difference))}`}</span>
+    </div>
+    <div class="report-summary recon-summary">
+      <div class="summary-item"><span>Book balance (as of date)</span><strong>${money(p.bookBalance)}</strong></div>
+      <div class="summary-item"><span>Beginning cleared balance</span><strong>${money(p.beginningBalance)}</strong></div>
+      <div class="summary-item"><span>Selected items</span><strong id="recon-selected">${money(t.selectedTotal)}</strong></div>
+      <div class="summary-item"><span>Cleared balance</span><strong id="recon-cleared">${money(t.clearedBalance)}</strong></div>
+      <div class="summary-item"><span>Statement ending balance</span><strong>${money(p.statementBalance)}</strong></div>
+      <div class="summary-item"><span>Outstanding (book − cleared)</span><strong id="recon-outstanding">${money(t.outstandingTotal)}</strong></div>
+    </div>
+    <p class="muted small recon-help" id="recon-hint">${writable
+      ? (t.balanced
+        ? 'Cleared balance matches the statement ending balance. Click Complete reconciliation to record it.'
+        : 'Tick the transactions that appear on the bank statement. The reconciliation can be completed when the cleared balance equals the statement ending balance.')
+      : 'Read-only role: you can preview the reconciliation, but only an Admin, Accountant or Bookkeeper can complete it.'}</p>
+    <div class="report-table-wrap">
+      <table class="table compact recon-table">
+        <thead><tr><th style="width:36px"></th><th style="width:96px">Date</th><th style="width:66px">Entry</th><th>Description / memo</th><th class="num" style="width:110px">Deposit</th><th class="num" style="width:110px">Withdrawal</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="recon-actions">
+      <span class="muted small" id="recon-actions-hint">${t.selectedCount} of ${p.lines.length} uncleared items selected</span>
+      ${writable ? `<button type="button" class="btn primary" id="recon-complete" ${t.balanced ? '' : 'disabled'}>Complete reconciliation</button>` : ''}
+    </div>
+  </div>`;
+}
+
+async function renderReconcile(view) {
+  await loadAccounts();
+  const bankAccounts = state.accounts.filter((a) => a.isActive && a.type === 'asset' && a.subtype === 'bank');
+  const { reconciliations } = await api('/api/reconciliations');
+  if (!view.isConnected) return;
+  const st = reconcileState;
+  st.history = reconciliations;
+  if (st.form.accountId && !bankAccounts.some((a) => String(a.id) === String(st.form.accountId))) st.form.accountId = '';
+  if (!st.form.accountId && bankAccounts.length) st.form.accountId = String(bankAccounts[0].id);
+  const writable = canWrite();
+  const p = st.preview;
+  view.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h2>Bank Reconciliation</h2>
+        <p class="sub">Match bank statement ending balances against cleared transactions in your books</p>
+      </div>
+    </div>
+    ${st.error ? `<div class="card error-card"><strong>Reconciliation problem</strong><p style="margin-top:6px">${esc(st.error)}</p></div>` : ''}
+    ${!bankAccounts.length ? '<div class="card empty">No active bank accounts. Add an asset account with detail type Bank in Chart of Accounts first.</div>' : `
+    <div class="card">
+      <div class="card-head">
+        <h3>Start a reconciliation</h3>
+        <span class="muted small">Enter the ending balance shown on the bank statement</span>
+      </div>
+      <form id="recon-form" novalidate>
+        <div class="form-grid recon-form-grid">
+          <label>Bank account
+            <select id="recon-account">
+              ${bankAccounts.map((a) => `<option value="${a.id}" ${String(a.id) === String(st.form.accountId) ? 'selected' : ''}>${esc(a.number)} · ${esc(a.name)}</option>`).join('')}
+            </select>
+          </label>
+          <label>Statement date
+            <input type="date" id="recon-date" value="${esc(st.form.statementDate)}">
+          </label>
+          <label>Statement ending balance
+            <input id="recon-balance" inputmode="decimal" placeholder="0.00" autocomplete="off" value="${esc(st.form.statementBalance)}">
+          </label>
+          <div class="recon-form-actions">
+            <button type="submit" class="btn primary" id="recon-load" ${st.busy ? 'disabled' : ''}>${st.busy ? 'Loading…' : (p ? 'Reload statement' : 'Load statement')}</button>
+          </div>
+        </div>
+      </form>
+    </div>
+    ${p ? reconcilePreviewHtml(p, writable) : ''}`}
+    <div class="card">
+      <div class="card-head">
+        <h3>Reconciliation history</h3>
+        <span class="muted small">${plural(st.history.length, 'completed reconciliation')}</span>
+      </div>
+      ${st.history.length ? `<div class="report-table-wrap"><table class="table compact">
+        <thead><tr><th>Statement date</th><th>Account</th><th class="num">Statement balance</th><th class="num">Cleared items</th><th>Completed</th><th class="actions"></th></tr></thead>
+        <tbody>${st.history.map((r) => `<tr>
+          <td class="mono">${esc(r.statementDate)}</td>
+          <td><span class="mono">${esc(r.accountNumber)}</span> · ${esc(r.accountName)}</td>
+          <td class="num">${money(r.statementBalance)}</td>
+          <td class="num">${r.clearedCount ?? '—'}</td>
+          <td class="muted small">${esc(r.completedAt || '')}${r.completedByName ? ` · ${esc(r.completedByName)}` : ''}</td>
+          <td class="actions">${writable ? `<button type="button" class="btn link small danger" data-del-recon="${r.id}" data-recon-date="${esc(r.statementDate)}">Delete</button>` : ''}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<div class="empty">No bank reconciliations completed yet.</div>'}
+    </div>`;
+
+  const form = $('#recon-form', view);
+  if (form) {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const accountId = Number($('#recon-account', view).value);
+      const statementDate = $('#recon-date', view).value;
+      const raw = $('#recon-balance', view).value.trim();
+      st.form = { accountId: String(accountId || ''), statementDate, statementBalance: raw };
+      const cents = parseMoney(raw);
+      if (!raw || !Number.isFinite(cents)) {
+        st.error = 'Enter a valid statement ending balance (e.g. 2500.00).';
+        st.preview = null;
+        st.selected = new Set();
+        await renderReconcile(view);
+        return;
+      }
+      st.busy = true;
+      st.error = '';
+      await renderReconcile(view);
+      try {
+        const preview = await api('/api/reconciliations/preview', {
+          method: 'POST',
+          body: { accountId, statementDate, statementBalance: cents, clearedLineIds: [] },
+        });
+        st.preview = preview;
+        st.selected = new Set(preview.selectedLineIds || []);
+      } catch (err) {
+        st.error = err.message;
+        st.preview = null;
+        st.selected = new Set();
+      } finally {
+        st.busy = false;
+      }
+      if (view.isConnected) await renderReconcile(view);
+    });
+  }
+
+  $$('[data-recon-line]', view).forEach((cb) => cb.addEventListener('change', () => {
+    const id = Number(cb.dataset.reconLine);
+    if (cb.checked) st.selected.add(id); else st.selected.delete(id);
+    updateReconcileSummary(view);
+  }));
+
+  $('#recon-complete', view)?.addEventListener('click', async () => {
+    const current = st.preview;
+    if (!current || st.busy) return;
+    const t = reconcileTotals();
+    if (!t.balanced) return;
+    st.busy = true;
+    st.error = '';
+    const btn = $('#recon-complete', view);
+    if (btn) { btn.disabled = true; btn.textContent = 'Completing…'; }
+    try {
+      const res = await api('/api/reconciliations', {
+        method: 'POST',
+        body: {
+          accountId: current.account.id,
+          statementDate: current.statementDate,
+          statementBalance: current.statementBalance,
+          clearedLineIds: [...st.selected],
+        },
+      });
+      const r = res.reconciliation;
+      toast(`Reconciliation completed — ${r.accountNumber} ${r.accountName}, statement ${r.statementDate} (${money(r.statementBalance)})`, 'success');
+      st.preview = null;
+      st.selected = new Set();
+      st.form.statementBalance = '';
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      st.busy = false;
+    }
+    if (view.isConnected) await renderReconcile(view);
+  });
+
+  $$('[data-del-recon]', view).forEach((btn) => btn.addEventListener('click', async () => {
+    if (!confirm(`Delete the reconciliation for statement date ${btn.dataset.reconDate}? Its cleared items become uncleared again.`)) return;
+    try {
+      await api(`/api/reconciliations/${btn.dataset.delRecon}`, { method: 'DELETE' });
+      toast('Reconciliation deleted', 'success');
+      st.preview = null;
+      st.selected = new Set();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+    if (view.isConnected) await renderReconcile(view);
+  }));
+}
+
+// ============================================================== SP6: audit log
+async function renderAudit(view) {
+  if (!['admin', 'accountant'].includes(state.user?.role)) { await showTab('dashboard'); return; }
+  const data = await api('/api/audit-log?limit=300');
+  if (!view.isConnected) return;
+  const entries = data.entries || [];
+  view.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h2>Audit Log</h2>
+        <p class="sub">Chronological record of changes — who did what and when. Showing the latest ${entries.length} of ${data.total} entries.</p>
+      </div>
+      <div class="head-actions">
+        <input id="audit-search" class="search" placeholder="Search audit log…" autocomplete="off">
+      </div>
+    </div>
+    <div class="card table-card">
+      ${entries.length === 0 ? '<div class="empty">No audit entries yet.</div>' : `
+      <table class="table compact" id="audit-table">
+        <thead><tr><th style="width:150px">When</th><th>User</th><th style="width:120px">Action</th><th style="width:150px">Entity</th><th>Summary</th></tr></thead>
+        <tbody>${entries.map((e) => `<tr data-search="${esc(`${e.userName} ${e.userEmail} ${e.action} ${e.entityType} ${e.summary}`.toLowerCase())}">
+          <td class="mono small">${esc(e.createdAt || '')}</td>
+          <td><strong>${esc(e.userName || 'System')}</strong>${e.userEmail ? `<br><span class="muted small">${esc(e.userEmail)}</span>` : ''}</td>
+          <td><span class="badge ${AUDIT_ACTION_BADGE[e.action] || 'grey'}">${esc(e.action)}</span></td>
+          <td>${e.entityType ? `<span class="mono small">${esc(e.entityType)}${e.entityId ? ` #${esc(e.entityId)}` : ''}</span>` : '—'}</td>
+          <td>${esc(e.summary)}</td>
+        </tr>`).join('')}</tbody>
+      </table>`}
+    </div>`;
+  applySearch('audit-search', 'audit-table');
 }
 
 init();

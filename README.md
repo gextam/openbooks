@@ -21,10 +21,12 @@ zero-framework Node.js server backed by **MySQL**, with a vanilla JS single-page
 | **SP3** | **Transactions** | Invoices, sales receipts, bills, bill payments, customer payments, credit memos — each posts double-entry journals automatically | ✅ **Done** |
 | **SP4** | **Financial reports** | Profit & Loss, Balance Sheet, A/R & A/P aging, cash-flow summary, CSV export | ✅ **Done** |
 | **SP5** | **QuickBooks import** | Import existing installations: IIF files (QuickBooks Desktop exports), QBO-style CSV exports (lists + transactions), column mapping, dry-run preview, validation, duplicate handling | ✅ **Done** |
-| **SP6** | **Banking & polish** | Bank reconciliation, audit trail/voiding, backup & restore, attachments, multi-company | ⬜ Planned |
+| **SP6** | **Banking & polish** | Bank reconciliation, audit trail & voiding, backup & restore — ✅ delivered; attachments, multi-company — ⬜ planned | 🟡 **Partial** |
 
-> Delivered ahead of SP6: the **start page** (two links: set up a new company, or import
-> existing QuickBooks data) and the **new-company setup wizard** — see below.
+> SP6 has been delivered in slices: **bank reconciliation, audit trail/voiding and backup & restore** are
+> live (see the SP6 section below). Attachments and multi-company remain on the roadmap. Delivered
+> ahead of SP6: the **start page** (two links: set up a new company, or import existing QuickBooks data)
+> and the **new-company setup wizard** with its administrator account.
 
 ---
 
@@ -311,10 +313,10 @@ account** screen the first time someone opens them (works only while the `users`
 
 | Role | Can do |
 |------|--------|
-| **Admin** | Everything: all books, reports, import, accounting settings, company profile, **Users & Roles**, and creating/replacing a company |
-| **Accountant** | All books, reports, import, accounting settings (terms, tax codes, accounts, company profile) — no user management, no company setup |
-| **Bookkeeper** | Day-to-day lists (customers, vendors, items), journal, invoices/credit memos, bills, payments, import — no accounts/settings/company changes, no user management |
-| **Viewer** | Read-only: all books and reports (no create/edit/delete), dry-run import preview allowed; no settings/users tabs |
+| **Admin** | Everything: all books, reports, import, accounting settings, company profile, bank reconciliation, audit log, **backup & restore**, **Users & Roles**, and creating/replacing a company |
+| **Accountant** | All books, reports, import, accounting settings (terms, tax codes, accounts, company profile), bank reconciliation and the **audit log** — no user management, no company setup, no backup/restore |
+| **Bookkeeper** | Day-to-day lists (customers, vendors, items), journal (post, void and delete manual entries), invoices/credit memos, bills, payments, import and bank reconciliation — no accounts/settings/company changes, no audit log, no user management or backup |
+| **Viewer** | Read-only: all books and reports, dry-run import preview and reconciliation preview; no create/edit/delete, no settings/audit/users tabs, no backup |
 
 Role permissions are enforced server-side in `server/http.js` (HTTP 401 when signed out, 403 when
 the role may not perform the action) and reflected in the UI (navigation tabs are hidden per role,
@@ -361,6 +363,74 @@ lives in `/home/terrawire/public_html/openbooks` on the server.
 
 ---
 
+## SP6 — Banking & audit core (delivered)
+
+The first SP6 slice adds bank reconciliation, an audit trail with journal voiding, and admin-only
+backup & restore. Attachments and multi-company remain planned.
+
+### Bank reconciliation
+- Reconcile any active **bank** account (asset account with detail type Bank, e.g. Checking/Savings)
+  against a bank statement ending balance and date.
+- The preview shows the **book balance** as of the statement date, the **beginning cleared balance**
+  (lines cleared in earlier completed reconciliations), the **selected items** total, the **cleared
+  balance**, the **statement ending balance**, the **difference** and the **outstanding** amount
+  (`book balance − cleared balance`). Only uncleared bank-account lines dated on/before the statement
+  date are offered.
+- Tick the items that appear on the statement: deposits add (`debit − credit`), withdrawals subtract.
+  A reconciliation can be completed only when the **cleared balance equals the statement ending
+  balance** (difference = 0). Completing stores the reconciliation and its cleared journal lines;
+  statement dates must move forward per account.
+- Completed reconciliations are listed in **Reconciliation history** (newest first, with cleared item
+  count, completion time and user) and only the latest one for an account can be deleted (its cleared
+  lines become uncleared again).
+- Every completed reconciliation is recorded in the audit log. Viewers can preview read-only; Admin,
+  Accountant and Bookkeeper can complete/delete.
+
+### Audit trail & voiding
+- `audit_log` records every successful mutating API call with a snapshot of the acting user
+  (id/name/email), action, entity type/id, human-readable summary, timestamp and sanitized details
+  (passwords are stored as `[redacted]`, import file contents as `[N chars]`, backup payloads as
+  `[backup file]`). Login, logout, password changes, user management, company setup, imports,
+  reconciliation and backup restore are all included; read-only previews are not.
+- **Audit Log tab** (Admin and Accountant only): newest-first list with a search box, filterable via
+  `GET /api/audit-log?action=&entityType=&limit=&offset=`.
+- **Voiding journal entries**: manual journal entries can be voided from the Journal tab (or
+  `POST /api/journal/:id/void`). Voiding posts a **dated reversal** (today) that swaps every debit and
+  credit, labelled `Reversal` (`source = 'reversal'`) and linked both ways with the original.
+  - Both entries stay in the ledger and keep the books balanced (net zero from the reversal date on).
+  - A voided entry cannot be voided again or deleted; a reversal entry cannot be voided or deleted.
+  - Journal entries posted automatically by invoices/bills/payments cannot be voided directly — delete
+    or reverse the source document instead.
+  - Un-voided manual entries can still be deleted as before.
+
+### Backup & restore (Admin only)
+- `GET /api/backup/export` downloads `openbooks-backup-<UTC timestamp>.json`: format
+  `openbooks-backup`, version `1`, `exportedAt`, the `company` row, every business table (accounts,
+  journal, lists, transactions, counters, import batches, reconciliations, audit log) plus `users`
+  (including scrypt password hashes so restored users keep their passwords). Sessions are not exported.
+- `POST /api/backup/restore` with `{ backup, confirm: true }` validates the file and replaces the whole
+  database in **one transaction** (child-first deletes, parent-first inserts, column-whitelisted rows).
+  The backup must contain at least one active administrator; a fresh session is issued for the restored
+  admin (preferring the acting admin's email) so the caller stays signed in, and all old sessions are
+  cleared. The restore itself is appended to the restored audit log.
+- **Settings → Backup & restore** (Admin): download button plus "Restore from backup…" file picker with
+  a confirmation prompt. `POST /api/backup/restore` accepts request bodies up to 25 MB.
+
+**SP6 API additions**
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/journal/:id/void` | Void a manual journal entry (posts reversal dated today) → `{ voidedEntry, reversalEntry }` |
+| POST | `/api/reconciliations/preview` | Read-only statement preview: `{ accountId, statementDate, statementBalance (cents), clearedLineIds? }` |
+| GET | `/api/reconciliations?accountId=` | Completed reconciliations (newest first, optional account filter) |
+| POST | `/api/reconciliations` | Complete a reconciliation (must balance); body as preview → `{ reconciliation }` |
+| DELETE | `/api/reconciliations/:id` | Delete the latest reconciliation for its account |
+| GET | `/api/audit-log?action=&entityType=&limit=&offset=` | Audit entries, newest first (Admin/Accountant) → `{ total, entries }` |
+| GET | `/api/backup/export` | Download full JSON backup (Admin only) |
+| POST | `/api/backup/restore` | Restore a backup (Admin only): `{ backup, confirm: true }` → `{ restored, user }` + new session cookie |
+
+---
+
 ## Quick start
 
 ```powershell
@@ -397,12 +467,12 @@ ledgerlite/
 │  ├─ db.js             connection pool, schema DDL, default chart seeding
 │  ├─ auth.js           password hashing (scrypt), session tokens, role definitions and policy helpers (pure)
 │  ├─ import.js         QuickBooks import helpers: CSV/IIF parsers, header mapping, type mapping, value parsers (pure)
-│  ├─ service.js        accounting engine: accounts, journal, reports (incl. SP4 statements + CSV), dashboard, lists, transactions, QuickBooks import, company setup, users/roles/sessions
-│  └─ http.js           tiny router + JSON API + static file serving, cookie sessions and role-based route authorization
+│  ├─ service.js        accounting engine: accounts, journal (+voiding), reports (incl. SP4 statements + CSV), dashboard, lists, transactions, QuickBooks import, company setup, users/roles/sessions, audit trail, bank reconciliation, backup/restore
+│  └─ http.js           tiny router + JSON API + static file serving, cookie sessions, role-based route authorization and audit middleware
 ├─ public/
 │  ├─ index.html        app shell + dialogs (account, list, transaction, user, password)
 │  ├─ styles.css        styling
-│  └─ app.js            SPA: start page, auth screens, new-company wizard, dashboard, accounts, journal, lists, transactions, reports, import, users, settings
+│  └─ app.js            SPA: start page, auth screens, new-company wizard, dashboard, accounts, journal, lists, transactions, reconcile, reports, import, audit log, users, settings
 └─ test/
    ├─ core.test.js      node:test suite: core ledger (SP1)
    ├─ lists.test.js     node:test suite: lists & entities (SP2)
@@ -410,7 +480,8 @@ ledgerlite/
    ├─ reports.test.js   node:test suite: P&L, balance sheet, aging, cash flow, CSV (SP4)
    ├─ import.test.js    node:test suite: IIF/CSV parsing, mapping, preview, commit, duplicates (SP5)
    ├─ setup.test.js     node:test suite: new-company setup, data reset, opening balances, admin creation
-   └─ auth.test.js      node:test suite: password/session helpers, user management, bootstrap, HTTP auth & role permissions
+   ├─ auth.test.js      node:test suite: password/session helpers, user management, bootstrap, HTTP auth & role permissions
+   └─ sp6.test.js       node:test suite: journal voiding, audit trail, bank reconciliation, backup & restore (SP6)
 ```
 
 ## Data model
@@ -419,7 +490,7 @@ ledgerlite/
 - `users` — company users: `company_id`, `name`, `email` (unique, case-insensitive), `password_hash` (scrypt), `role` (`admin` | `accountant` | `bookkeeper` | `viewer`), `is_active`, `last_login_at`
 - `sessions` — login sessions: `token_hash` (SHA-256, unique), `user_id` (cascade delete), `expires_at`; deleted on company reset or password change
 - `accounts` — number (unique), name, type, subtype, description, is_active
-- `journal_entries` — entry_no (unique), date, memo, reference, source
+- `journal_entries` — entry_no (unique), date, memo, reference, source (`manual`, `invoice`, `credit_memo`, `bill`, `payment`, `bill_payment`, `reversal`), voided_at, voided_by, reversal_entry_id, reverses_entry_id
 - `journal_lines` — entry_id (cascade delete), account_id, debit, credit (cents), description
 - `payment_terms` — name (unique), due_days, is_active
 - `tax_codes` — name (unique), rate_bps (basis points), is_active
@@ -439,6 +510,9 @@ ledgerlite/
 - `bill_payments` — payment_no (unique), vendor_id, date, method, reference, account_id, amount, journal_entry_id
 - `bill_payment_applications` — bill_payment_id (cascade), bill_id, amount, created_at
 - `import_batches` — format (`iif` | `csv`), filename, summary JSON (counts + created per kind), created_at
+- `audit_log` — user_id, user_name, user_email (snapshot), action, entity_type, entity_id, summary, details JSON, created_at
+- `bank_reconciliations` — account_id (bank account), statement_date, statement_balance, beginning_balance (cents), status (`completed`), created_by, completed_by, completed_at
+- `bank_reconciliation_items` — reconciliation_id, journal_line_id (unique — a bank line can be cleared once; cascade deletes)
 
 ## API
 

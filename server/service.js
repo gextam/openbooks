@@ -75,6 +75,7 @@ const SOURCE_LABELS = {
   bill: 'a bill',
   payment: 'a customer payment',
   bill_payment: 'a bill payment',
+  reversal: 'a reversal entry',
 };
 
 function fmtCents(cents) {
@@ -760,6 +761,16 @@ export function createService(db) {
        WHERE l.entry_id = ? ORDER BY l.id`,
       [entry.id]
     )).map(toEntryLine);
+    let reversalEntryNo = null;
+    let reversesEntryNo = null;
+    if (entry.reversal_entry_id) {
+      const r = await one('SELECT entry_no FROM journal_entries WHERE id = ?', [entry.reversal_entry_id]);
+      reversalEntryNo = r ? Number(r.entry_no) : null;
+    }
+    if (entry.reverses_entry_id) {
+      const r = await one('SELECT entry_no FROM journal_entries WHERE id = ?', [entry.reverses_entry_id]);
+      reversesEntryNo = r ? Number(r.entry_no) : null;
+    }
     return {
       id: Number(entry.id),
       entryNo: Number(entry.entry_no),
@@ -767,6 +778,12 @@ export function createService(db) {
       memo: entry.memo,
       reference: entry.reference,
       source: entry.source,
+      voidedAt: entry.voided_at || null,
+      voidedBy: entry.voided_by ? Number(entry.voided_by) : null,
+      reversalEntryId: entry.reversal_entry_id ? Number(entry.reversal_entry_id) : null,
+      reversalEntryNo,
+      reversesEntryId: entry.reverses_entry_id ? Number(entry.reverses_entry_id) : null,
+      reversesEntryNo,
       createdAt: entry.created_at,
       total: lines.reduce((s, l) => s + l.debit, 0),
       lines,
@@ -856,12 +873,65 @@ export function createService(db) {
     return getEntry(entryId);
   }
 
+  /**
+   * Void a manual journal entry by posting a dated reversal (debits <-> credits).
+   * Both entries stay in the ledger; the voided original points at its reversal
+   * and the reversal points back at the original.
+   */
+  async function voidEntry(id, { userId } = {}) {
+    const entry = await one('SELECT * FROM journal_entries WHERE id = ?', [Number(id)]);
+    if (!entry) throw new AppError(404, 'Journal entry not found');
+    if (entry.reverses_entry_id) throw new AppError(400, 'Reversal entries cannot be voided');
+    if (entry.voided_at) throw new AppError(409, `Journal entry #${entry.entry_no} is already voided`);
+    if (entry.source !== 'manual') {
+      const sourceLabel = SOURCE_LABELS[entry.source] || entry.source;
+      throw new AppError(
+        400,
+        `Only manual journal entries can be voided. Journal entry #${entry.entry_no} was posted automatically by ` +
+        `${sourceLabel}${entry.reference ? ` ${entry.reference}` : ''} — delete or reverse that transaction instead.`
+      );
+    }
+    const lines = await all('SELECT * FROM journal_lines WHERE entry_id = ? ORDER BY id', [entry.id]);
+    const conn = await db.getConnection();
+    let reversalId;
+    try {
+      await conn.beginTransaction();
+      const posted = await postTransactionEntry(conn, {
+        date: todayIso(),
+        memo: `Void of entry #${entry.entry_no}${entry.memo ? ` — ${entry.memo}` : ''}`.slice(0, 500),
+        reference: `VOID #${entry.entry_no}`.slice(0, 120),
+        source: 'reversal',
+        lines: lines.map((l) => ({
+          accountId: l.account_id,
+          debit: Number(l.credit),
+          credit: Number(l.debit),
+          description: `Reversal — ${l.description || `entry #${entry.entry_no}`}`.slice(0, 500),
+        })),
+      });
+      reversalId = posted.entryId;
+      await conn.query(
+        'UPDATE journal_entries SET voided_at = NOW(), voided_by = ?, reversal_entry_id = ? WHERE id = ?',
+        [userId ? Number(userId) : null, reversalId, entry.id]
+      );
+      await conn.query('UPDATE journal_entries SET reverses_entry_id = ? WHERE id = ?', [entry.id, reversalId]);
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+    return { voidedEntry: await getEntry(entry.id), reversalEntry: await getEntry(reversalId) };
+  }
+
   async function deleteEntry(id) {
     const entry = await one(
-      'SELECT id, entry_no, source, reference FROM journal_entries WHERE id = ?',
+      'SELECT id, entry_no, source, reference, voided_at, reverses_entry_id FROM journal_entries WHERE id = ?',
       [Number(id)]
     );
     if (!entry) throw new AppError(404, 'Journal entry not found');
+    if (entry.reverses_entry_id) throw new AppError(400, 'Reversal entries cannot be deleted');
+    if (entry.voided_at) throw new AppError(400, 'Voided entries cannot be deleted');
     if (entry.source !== 'manual') {
       const sourceLabel = SOURCE_LABELS[entry.source] || entry.source;
       throw new AppError(
@@ -3666,7 +3736,7 @@ export function createService(db) {
   // Children are listed before the tables they reference so the reset inside
   // the setup transaction never violates a foreign key.
   const COMPANY_RESET_TABLES = [
-    'sessions', 'users',
+    'sessions', 'users', 'audit_log', 'bank_reconciliation_items', 'bank_reconciliations',
     'bill_payment_applications', 'bill_payments',
     'payment_applications', 'payments',
     'credit_memo_applications', 'credit_memos',
@@ -4066,6 +4136,475 @@ export function createService(db) {
     return { user: await getUser(adminId), token };
   }
 
+  // ------------------------------------------------------------ audit trail
+  async function recordAudit(input = {}) {
+    const action = trimStr(input.action, 60);
+    if (!action) return null;
+    let details = input.details;
+    if (details === undefined || details === null) details = null;
+    else if (typeof details !== 'string') details = JSON.stringify(details);
+    const info = await run(
+      `INSERT INTO audit_log (user_id, user_name, user_email, action, entity_type, entity_id, summary, details)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.userId ? Number(input.userId) : null,
+        trimStr(input.userName, 120),
+        trimStr(input.userEmail, 190),
+        action,
+        trimStr(input.entityType, 60),
+        trimStr(input.entityId === undefined || input.entityId === null ? '' : String(input.entityId), 60),
+        trimStr(input.summary, 500),
+        details,
+      ]
+    );
+    return Number(info.insertId);
+  }
+
+  function parseJsonOrNull(value) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'object') return value;
+    try { return JSON.parse(value); } catch { return value; }
+  }
+
+  async function listAuditLog({ limit = 200, offset = 0, action, entityType } = {}) {
+    const n = Math.min(Math.max(Number(limit) || 200, 1), 500);
+    const off = Math.max(Number(offset) || 0, 0);
+    const where = [];
+    const params = [];
+    if (action) { where.push('action = ?'); params.push(String(action)); }
+    if (entityType) { where.push('entity_type = ?'); params.push(String(entityType)); }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const [[countRow]] = await db.query(`SELECT COUNT(*) AS n FROM audit_log ${clause}`, params);
+    const rows = await all(
+      `SELECT * FROM audit_log ${clause} ORDER BY id DESC LIMIT ? OFFSET ?`,
+      [...params, n, off]
+    );
+    return {
+      total: Number(countRow.n),
+      entries: rows.map((r) => ({
+        id: Number(r.id),
+        userId: r.user_id === null ? null : Number(r.user_id),
+        userName: r.user_name,
+        userEmail: r.user_email,
+        action: r.action,
+        entityType: r.entity_type,
+        entityId: r.entity_id,
+        summary: r.summary,
+        details: parseJsonOrNull(r.details),
+        createdAt: r.created_at,
+      })),
+    };
+  }
+
+  // ------------------------------------------------------- bank reconciliation
+  const STATEMENT_MAX_CENTS = 1_000_000_000_000;
+
+  async function requireBankAccount(accountId) {
+    const id = Number(accountId);
+    if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Choose a bank account to reconcile');
+    const account = await getAccount(id);
+    if (account.type !== 'asset' || account.subtype !== 'bank') {
+      throw new AppError(400, `Account ${account.number} ${account.name} is not a bank account`);
+    }
+    return account;
+  }
+
+  function parseStatementBalance(value) {
+    if (value === undefined || value === null || value === '') {
+      throw new AppError(400, 'Statement ending balance is required (in cents)');
+    }
+    const cents = Number(value);
+    if (!Number.isInteger(cents)) throw new AppError(400, 'Statement ending balance must be an amount in cents');
+    if (Math.abs(cents) > STATEMENT_MAX_CENTS) throw new AppError(400, 'Statement ending balance is too large');
+    return cents;
+  }
+
+  function toReconciliation(row) {
+    return {
+      id: Number(row.id),
+      accountId: Number(row.account_id),
+      accountNumber: row.account_number,
+      accountName: row.account_name,
+      statementDate: row.statement_date,
+      statementBalance: Number(row.statement_balance),
+      beginningBalance: Number(row.beginning_balance),
+      clearedBalance: Number(row.statement_balance),
+      clearedCount: row.cleared_count === undefined ? undefined : Number(row.cleared_count),
+      status: row.status,
+      createdBy: row.created_by ? Number(row.created_by) : null,
+      completedBy: row.completed_by ? Number(row.completed_by) : null,
+      completedByName: row.completed_by_name || '',
+      completedAt: row.completed_at,
+      createdAt: row.created_at,
+    };
+  }
+
+  async function getReconciliation(id) {
+    const row = await one(
+      `SELECT r.*, a.number AS account_number, a.name AS account_name,
+              (SELECT COUNT(*) FROM bank_reconciliation_items i WHERE i.reconciliation_id = r.id) AS cleared_count,
+              u.name AS completed_by_name
+       FROM bank_reconciliations r
+       JOIN accounts a ON a.id = r.account_id
+       LEFT JOIN users u ON u.id = r.completed_by
+       WHERE r.id = ?`,
+      [Number(id)]
+    );
+    if (!row) throw new AppError(404, 'Reconciliation not found');
+    return toReconciliation(row);
+  }
+
+  /**
+   * Work out the cleared balance, difference to the bank statement and the list
+   * of uncleared bank-account lines for a statement. Read-only; used by both
+   * the preview endpoint and the completion transaction.
+   */
+  async function computeReconciliation(input = {}, conn = null) {
+    const qAll = async (sql, params = []) => (conn ? (await conn.query(sql, params))[0] : await all(sql, params));
+    const qOne = async (sql, params = []) => (await qAll(sql, params))[0];
+
+    const account = await requireBankAccount(input.accountId);
+    const statementDate = input.statementDate;
+    assertDate(statementDate, 'Statement date');
+    const statementBalance = parseStatementBalance(input.statementBalance);
+
+    const rawIds = input.clearedLineIds === undefined || input.clearedLineIds === null ? [] : input.clearedLineIds;
+    if (!Array.isArray(rawIds)) throw new AppError(400, 'clearedLineIds must be a list of journal line ids');
+    const selectedIds = [];
+    for (const raw of rawIds) {
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n <= 0) throw new AppError(400, `Invalid journal line id: ${raw}`);
+      if (!selectedIds.includes(n)) selectedIds.push(n);
+    }
+
+    const latest = await qOne(
+      `SELECT id, statement_date FROM bank_reconciliations
+       WHERE account_id = ? AND status = 'completed'
+       ORDER BY statement_date DESC, id DESC LIMIT 1`,
+      [account.id]
+    );
+    if (latest && statementDate <= latest.statement_date) {
+      throw new AppError(400, `Statement date must be after the last completed reconciliation (${latest.statement_date})`);
+    }
+
+    const beginningRow = await qOne(
+      `SELECT COALESCE(SUM(l.debit - l.credit), 0) AS effect
+       FROM bank_reconciliation_items i
+       JOIN bank_reconciliations r ON r.id = i.reconciliation_id AND r.status = 'completed'
+       JOIN journal_lines l ON l.id = i.journal_line_id
+       JOIN journal_entries e ON e.id = l.entry_id
+       WHERE r.account_id = ? AND l.account_id = ? AND e.date <= ?`,
+      [account.id, account.id, statementDate]
+    );
+    const beginningBalance = Number(beginningRow.effect) || 0;
+
+    const eligibleRows = await qAll(
+      `SELECT l.id AS line_id, l.entry_id, l.debit, l.credit, l.description AS line_description,
+              e.entry_no, e.date, e.memo, e.reference, e.source, e.voided_at
+       FROM journal_lines l
+       JOIN journal_entries e ON e.id = l.entry_id
+       LEFT JOIN bank_reconciliation_items i ON i.journal_line_id = l.id
+       WHERE l.account_id = ? AND e.date <= ? AND i.journal_line_id IS NULL
+       ORDER BY e.date, e.entry_no, l.id`,
+      [account.id, statementDate]
+    );
+    const eligibleIds = new Set(eligibleRows.map((r) => Number(r.line_id)));
+
+    if (selectedIds.length) {
+      const placeholders = selectedIds.map(() => '?').join(', ');
+      const found = await qAll(
+        `SELECT l.id AS line_id, l.account_id, e.date, e.entry_no, i.reconciliation_id AS cleared_reconciliation_id
+         FROM journal_lines l
+         JOIN journal_entries e ON e.id = l.entry_id
+         LEFT JOIN bank_reconciliation_items i ON i.journal_line_id = l.id
+         WHERE l.id IN (${placeholders})`,
+        selectedIds
+      );
+      const foundMap = new Map(found.map((r) => [Number(r.line_id), r]));
+      for (const id of selectedIds) {
+        const row = foundMap.get(id);
+        if (!row) throw new AppError(400, `Journal line ${id} was not found`);
+        if (Number(row.account_id) !== account.id) {
+          throw new AppError(400, `Journal line ${id} does not belong to account ${account.number} ${account.name}`);
+        }
+        if (row.date > statementDate) {
+          throw new AppError(400, `Journal line ${id} (entry #${row.entry_no}, ${row.date}) is dated after the statement date ${statementDate}`);
+        }
+        if (row.cleared_reconciliation_id) {
+          throw new AppError(400, `Journal line ${id} is already cleared in a completed reconciliation`);
+        }
+        if (!eligibleIds.has(id)) throw new AppError(400, `Journal line ${id} is not available to clear`);
+      }
+    }
+
+    let selectedTotal = 0;
+    const lines = eligibleRows.map((r) => {
+      const id = Number(r.line_id);
+      const debit = Number(r.debit);
+      const credit = Number(r.credit);
+      const effect = debit - credit;
+      const selected = selectedIds.includes(id);
+      if (selected) selectedTotal += effect;
+      return {
+        id,
+        entryId: Number(r.entry_id),
+        entryNo: Number(r.entry_no),
+        date: r.date,
+        memo: r.memo,
+        reference: r.reference,
+        source: r.source,
+        description: r.line_description,
+        debit,
+        credit,
+        effect,
+        selected,
+        voided: !!r.voided_at,
+      };
+    });
+
+    const clearedBalance = beginningBalance + selectedTotal;
+    const difference = statementBalance - clearedBalance;
+    const bookRow = await qOne(
+      `SELECT COALESCE(SUM(l.debit - l.credit), 0) AS effect
+       FROM journal_lines l JOIN journal_entries e ON e.id = l.entry_id
+       WHERE l.account_id = ? AND e.date <= ?`,
+      [account.id, statementDate]
+    );
+    const bookBalance = Number(bookRow.effect) || 0;
+
+    return {
+      account: { id: account.id, number: account.number, name: account.name },
+      statementDate,
+      statementBalance,
+      beginningBalance,
+      selectedTotal,
+      clearedBalance,
+      difference,
+      balanced: difference === 0,
+      bookBalance,
+      outstandingTotal: bookBalance - clearedBalance,
+      selectedLineIds: selectedIds,
+      lines,
+    };
+  }
+
+  async function reconciliationPreview(input = {}) {
+    return computeReconciliation(input);
+  }
+
+  async function completeReconciliation(input = {}, { userId } = {}) {
+    const conn = await db.getConnection();
+    let reconId;
+    try {
+      await conn.beginTransaction();
+      const preview = await computeReconciliation(input, conn);
+      if (!preview.balanced) {
+        throw new AppError(
+          400,
+          `Reconciliation does not balance: the statement ending balance differs from the cleared balance by ${fmtCents(Math.abs(preview.difference))}`
+        );
+      }
+      const [info] = await conn.query(
+        `INSERT INTO bank_reconciliations
+           (account_id, statement_date, statement_balance, beginning_balance, status, created_by, completed_by, completed_at)
+         VALUES (?, ?, ?, ?, 'completed', ?, ?, NOW())`,
+        [
+          preview.account.id, preview.statementDate, preview.statementBalance, preview.beginningBalance,
+          userId ? Number(userId) : null, userId ? Number(userId) : null,
+        ]
+      );
+      reconId = Number(info.insertId);
+      for (const lineId of preview.selectedLineIds) {
+        await conn.query(
+          'INSERT INTO bank_reconciliation_items (reconciliation_id, journal_line_id) VALUES (?, ?)',
+          [reconId, lineId]
+        );
+      }
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      if (err && (err.code === 'ER_DUP_ENTRY' || err.errno === 1062)) {
+        throw new AppError(409, 'One of the selected lines was already cleared by another reconciliation. Reload and try again.');
+      }
+      throw err;
+    } finally {
+      conn.release();
+    }
+    return { reconciliation: await getReconciliation(reconId) };
+  }
+
+  async function listReconciliations({ accountId } = {}) {
+    const params = [];
+    let where = '';
+    if (accountId !== undefined && accountId !== null && accountId !== '') {
+      const id = Number(accountId);
+      if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Invalid account id');
+      where = 'WHERE r.account_id = ?';
+      params.push(id);
+    }
+    const rows = await all(
+      `SELECT r.*, a.number AS account_number, a.name AS account_name,
+              (SELECT COUNT(*) FROM bank_reconciliation_items i WHERE i.reconciliation_id = r.id) AS cleared_count,
+              u.name AS completed_by_name
+       FROM bank_reconciliations r
+       JOIN accounts a ON a.id = r.account_id
+       LEFT JOIN users u ON u.id = r.completed_by
+       ${where}
+       ORDER BY r.statement_date DESC, r.id DESC`,
+      params
+    );
+    return rows.map(toReconciliation);
+  }
+
+  async function deleteReconciliation(id) {
+    const row = await one('SELECT * FROM bank_reconciliations WHERE id = ?', [Number(id)]);
+    if (!row) throw new AppError(404, 'Reconciliation not found');
+    const later = await one(
+      `SELECT id FROM bank_reconciliations
+       WHERE account_id = ? AND (statement_date > ? OR (statement_date = ? AND id > ?)) LIMIT 1`,
+      [row.account_id, row.statement_date, row.statement_date, row.id]
+    );
+    if (later) throw new AppError(400, 'Only the latest reconciliation for an account can be deleted');
+    await run('DELETE FROM bank_reconciliations WHERE id = ?', [row.id]);
+    return { deleted: true };
+  }
+
+  // ------------------------------------------------------------ backup & restore
+  const BACKUP_FORMAT = 'openbooks-backup';
+  const BACKUP_VERSION = 1;
+  // Parent-first for inserts, child-first for deletes, so FKs stay satisfied.
+  const BACKUP_INSERT_ORDER = [
+    'company', 'users', 'accounts', 'payment_terms', 'tax_codes', 'customers', 'vendors', 'items', 'doc_counters',
+    'journal_entries', 'journal_lines', 'invoices', 'invoice_lines', 'credit_memos', 'credit_memo_lines',
+    'credit_memo_applications', 'bills', 'bill_lines', 'payments', 'payment_applications', 'bill_payments',
+    'bill_payment_applications', 'bank_reconciliations', 'bank_reconciliation_items', 'import_batches', 'audit_log',
+  ];
+  const BACKUP_TABLES = BACKUP_INSERT_ORDER.filter((t) => t !== 'company');
+  const BACKUP_DELETE_ORDER = [
+    'audit_log', 'bank_reconciliation_items', 'bank_reconciliations', 'import_batches',
+    'bill_payment_applications', 'bill_payments', 'payment_applications', 'payments', 'bill_lines', 'bills',
+    'credit_memo_applications', 'credit_memo_lines', 'credit_memos', 'invoice_lines', 'invoices',
+    'journal_lines', 'journal_entries', 'doc_counters', 'items', 'vendors', 'customers', 'tax_codes', 'payment_terms',
+    'accounts', 'sessions', 'users', 'company',
+  ];
+
+  async function exportBackup() {
+    const [companyRows] = await db.query('SELECT * FROM company WHERE id = 1');
+    const tables = {};
+    const counts = {};
+    for (const table of BACKUP_TABLES) {
+      const [rows] = await db.query(`SELECT * FROM \`${table}\``);
+      tables[table] = rows;
+      counts[table] = rows.length;
+    }
+    return {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      exportedAt: new Date().toISOString(),
+      company: companyRows[0] || null,
+      tables,
+      counts,
+    };
+  }
+
+  /**
+   * Replace the whole database with a backup file created by exportBackup().
+   * Runs in one transaction; sessions are cleared and the caller signs the
+   * restored administrator back in.
+   */
+  async function restoreBackup(input = {}) {
+    const backup = input.backup;
+    if (!backup || typeof backup !== 'object' || Array.isArray(backup)) throw new AppError(400, 'Backup payload is required');
+    if (backup.format !== BACKUP_FORMAT) throw new AppError(400, 'Unsupported backup file format');
+    if (Number(backup.version) !== BACKUP_VERSION) throw new AppError(400, `Unsupported backup version: ${backup.version}`);
+    if (!backup.company || typeof backup.company !== 'object' || Array.isArray(backup.company)) {
+      throw new AppError(400, 'Backup is missing the company record');
+    }
+    if (!trimStr(backup.company.name, 120)) throw new AppError(400, 'Backup company name is required');
+    if (!backup.tables || typeof backup.tables !== 'object' || Array.isArray(backup.tables)) {
+      throw new AppError(400, 'Backup is missing table data');
+    }
+    if (input.confirm !== true) {
+      throw new AppError(409, 'Restoring a backup replaces all current books and users. Confirm to continue.');
+    }
+    const tables = {};
+    for (const table of BACKUP_TABLES) {
+      const rows = backup.tables[table];
+      if (rows === undefined || rows === null) { tables[table] = []; continue; }
+      if (!Array.isArray(rows)) throw new AppError(400, `Backup table "${table}" must be a list of rows`);
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) {
+          throw new AppError(400, `Backup table "${table}" contains an invalid row`);
+        }
+      }
+      tables[table] = rows;
+    }
+    const activeAdmins = tables.users.filter((u) => u && u.role === 'admin' && Number(u.is_active) === 1);
+    if (!activeAdmins.length) throw new AppError(400, 'Backup must contain at least one active administrator');
+    const preferredEmail = input.preferredAdminEmail ? normalizeEmail(input.preferredAdminEmail) : '';
+    const adminRow = activeAdmins.find((u) => normalizeEmail(u.email) === preferredEmail) || activeAdmins[0];
+
+    const conn = await db.getConnection();
+    let counts = {};
+    try {
+      await conn.beginTransaction();
+      const [colRows] = await conn.query(
+        `SELECT TABLE_NAME AS tableName, COLUMN_NAME AS name, DATA_TYPE AS dataType
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY ORDINAL_POSITION`
+      );
+      const columnsByTable = new Map();
+      for (const c of colRows) {
+        if (!columnsByTable.has(c.tableName)) columnsByTable.set(c.tableName, []);
+        columnsByTable.get(c.tableName).push({ name: c.name, dataType: String(c.dataType).toLowerCase() });
+      }
+      for (const table of BACKUP_DELETE_ORDER) await conn.query(`DELETE FROM \`${table}\``);
+      for (const table of BACKUP_INSERT_ORDER) {
+        const columns = columnsByTable.get(table) || [];
+        const columnNames = columns.map((c) => c.name);
+        const jsonColumns = new Set(columns.filter((c) => c.dataType === 'json').map((c) => c.name));
+        const sourceRows = table === 'company' ? [backup.company] : (tables[table] || []);
+        const prepared = [];
+        for (const row of sourceRows) {
+          const values = [];
+          for (const col of columnNames) {
+            let value = row[col];
+            if (value === undefined) value = null;
+            if (table === 'company' && col === 'id') value = 1;
+            if (value !== null && jsonColumns.has(col) && typeof value !== 'string') value = JSON.stringify(value);
+            values.push(value);
+          }
+          prepared.push(values);
+        }
+        counts[table] = table === 'company' ? 1 : prepared.length;
+        if (!prepared.length) continue;
+        const colList = columnNames.map((c) => `\`${c}\``).join(', ');
+        for (let i = 0; i < prepared.length; i += 200) {
+          const chunk = prepared.slice(i, i + 200);
+          await conn.query(`INSERT INTO \`${table}\` (${colList}) VALUES ?`, [chunk]);
+        }
+      }
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      if (err instanceof AppError) throw err;
+      throw new AppError(400, `Could not restore backup: ${err.sqlMessage || err.message}`);
+    } finally {
+      conn.release();
+    }
+
+    const adminLookup = await one(
+      "SELECT id FROM users WHERE role = 'admin' AND is_active = 1 AND email = ? LIMIT 1",
+      [normalizeEmail(adminRow.email)]
+    );
+    const fallbackAdmin = adminLookup || await one(
+      "SELECT id FROM users WHERE role = 'admin' AND is_active = 1 ORDER BY id LIMIT 1"
+    );
+    return {
+      restored: { counts, company: await getCompany() },
+      admin: await getUser(fallbackAdmin.id),
+    };
+  }
+
   function meta() {
     return { accountTypes: ACCOUNT_TYPES, itemTypes: ITEM_TYPES, paymentMethods: PAYMENT_METHODS, roles: ROLES };
   }
@@ -4075,8 +4614,11 @@ export function createService(db) {
     companySetupInfo, setupCompany,
     listUsers, getUser, createUser, updateUser, deleteUser,
     hasUsers, authenticate, getSessionUser, logout, changePassword, bootstrapAdmin, createSessionForUser,
+    recordAudit, listAuditLog,
+    reconciliationPreview, completeReconciliation, listReconciliations, deleteReconciliation,
+    exportBackup, restoreBackup,
     listAccounts, getAccount, createAccount, updateAccount, deleteAccount,
-    listEntries, getEntry, createEntry, deleteEntry,
+    listEntries, getEntry, createEntry, voidEntry, deleteEntry,
     trialBalance, generalLedger, dashboard, meta,
     profitAndLoss, balanceSheet, arAging, apAging, cashFlow,
     trialBalanceCsv, generalLedgerCsv,

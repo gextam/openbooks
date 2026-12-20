@@ -90,6 +90,14 @@ function authorize(method, pathname, user) {
   if (matchesPrefix(pathname, '/api/users')) {
     return user.role === 'admin' ? null : { status: 403, error: 'Only an administrator can manage users' };
   }
+  if (matchesPrefix(pathname, '/api/backup')) {
+    return user.role === 'admin' ? null : { status: 403, error: 'Only an administrator can back up or restore data' };
+  }
+  if (matchesPrefix(pathname, '/api/audit-log')) {
+    return ['admin', 'accountant'].includes(user.role)
+      ? null
+      : { status: 403, error: 'Only administrators and accountants can view the audit log' };
+  }
   if (method === 'GET' || method === 'HEAD') return null;
   if (user.role === 'admin' || user.role === 'accountant') return null;
   if (user.role === 'bookkeeper') {
@@ -99,7 +107,7 @@ function authorize(method, pathname, user) {
     return null;
   }
   if (user.role === 'viewer') {
-    if (method === 'POST' && pathname === '/api/import/preview') return null;
+    if (method === 'POST' && (pathname === '/api/import/preview' || pathname === '/api/reconciliations/preview')) return null;
     return { status: 403, error: 'Your role (Viewer) is read-only' };
   }
   return { status: 403, error: 'You do not have permission to perform this action' };
@@ -115,13 +123,13 @@ function clientIp(req) {
   return forwarded || req.socket?.remoteAddress || 'unknown';
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > limit) {
         reject(new AppError(413, 'Request body too large'));
         req.destroy();
         return;
@@ -138,6 +146,125 @@ function readJsonBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+// --- audit trail helpers ----------------------------------------------------
+const AUDIT_ENTITY_BY_SEGMENT = {
+  accounts: 'account', terms: 'payment_term', 'tax-codes': 'tax_code', customers: 'customer',
+  vendors: 'vendor', items: 'item', invoices: 'invoice', 'credit-memos': 'credit_memo',
+  bills: 'bill', payments: 'payment', 'bill-payments': 'bill_payment', users: 'user',
+  reconciliations: 'reconciliation', journal: 'journal_entry',
+};
+const AUDIT_ACTION_BY_METHOD = { POST: 'create', PUT: 'update', PATCH: 'update', DELETE: 'delete' };
+const AUDIT_LABELS = {
+  account: 'account', payment_term: 'payment term', tax_code: 'tax code', customer: 'customer',
+  vendor: 'vendor', item: 'item', invoice: 'invoice', credit_memo: 'credit memo', bill: 'bill',
+  payment: 'customer payment', bill_payment: 'bill payment', user: 'user',
+  journal_entry: 'journal entry', reconciliation: 'reconciliation',
+};
+const AUDIT_VERBS = { create: 'Created', update: 'Updated', delete: 'Deleted', apply: 'Applied', void: 'Voided' };
+
+function sanitizeAuditObject(obj) {
+  const out = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (/password/i.test(key)) out[key] = '[redacted]';
+    else if (key === 'content' && typeof value === 'string') out[key] = `[${value.length} chars]`;
+    else if (key === 'backup') out[key] = '[backup file]';
+    else if (Array.isArray(value)) out[key] = `[${value.length} items]`;
+    else if (value && typeof value === 'object') out[key] = sanitizeAuditObject(value);
+    else out[key] = value;
+  }
+  return out;
+}
+
+function auditDetails(body) {
+  if (body === undefined || body === null) return null;
+  if (typeof body !== 'object' || Array.isArray(body)) return null;
+  const safe = sanitizeAuditObject(body);
+  return Object.keys(safe).length ? safe : null;
+}
+
+function fmtAuditCents(cents) {
+  const n = Number(cents);
+  return `$${(Number.isFinite(n) ? n / 100 : 0).toFixed(2)}`;
+}
+
+/** Turn a successful mutating API call into an audit log entry (or null to skip). */
+function describeAudit({ method, pathname, params, body, result, sessionUser }) {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return null;
+  if (pathname === '/api/import/preview' || pathname === '/api/reconciliations/preview') return null;
+  const details = auditDetails(body);
+  const actor = result?.user || result?.admin || sessionUser || null;
+  const make = (action, entityType, entityId, summary) => ({
+    action, entityType, entityId: entityId ?? '', summary, details, actor,
+  });
+
+  if (pathname === '/api/auth/login') {
+    return make('login', 'session', '', `Signed in as ${result?.user?.email || body?.email || 'user'}`);
+  }
+  if (pathname === '/api/auth/logout') return make('logout', 'session', '', 'Signed out');
+  if (pathname === '/api/auth/bootstrap') {
+    return make('create', 'user', result?.user?.id, `Created first administrator ${result?.user?.email || ''}`);
+  }
+  if (pathname === '/api/auth/change-password') return make('change_password', 'user', sessionUser?.id, 'Changed own password');
+
+  if (pathname === '/api/company/setup' && method === 'POST') {
+    return make('setup', 'company', 1, `Created company "${result?.company?.name || body?.name || ''}" with administrator ${result?.admin?.email || ''}`);
+  }
+  if (pathname === '/api/company' && method === 'PUT') {
+    return make('update', 'company', 1, `Updated company settings${result?.name ? ` — ${result.name}` : ''}`);
+  }
+  if (pathname === '/api/backup/restore') return make('restore', 'backup', '', 'Restored data from a backup file');
+  if (pathname === '/api/journal' && method === 'POST') {
+    const no = result?.entryNo ?? result?.id ?? '';
+    return make('create', 'journal_entry', result?.id ?? '', `Posted journal entry #${no}${result?.memo ? ` — ${result.memo}` : ''}`);
+  }
+  const journalVoid = pathname.match(/^\/api\/journal\/(\d+)\/void$/);
+  if (journalVoid && method === 'POST') {
+    const v = result?.voidedEntry;
+    const rev = result?.reversalEntry;
+    return make('void', 'journal_entry', v?.id ?? journalVoid[1],
+      `Voided journal entry #${v?.entryNo ?? journalVoid[1]}${rev?.entryNo ? ` with reversal entry #${rev.entryNo}` : ''}`);
+  }
+  if (pathname === '/api/import/commit') {
+    const s = result?.summary || {};
+    return make('import', 'import_batch', result?.batchId,
+      `Imported ${s.imported ?? 0} of ${s.total ?? 0} rows${body?.filename ? ` from ${body.filename}` : ''}`);
+  }
+  const reconIdMatch = pathname.match(/^\/api\/reconciliations\/(\d+)$/);
+  if (reconIdMatch && method === 'DELETE') {
+    return make('delete', 'reconciliation', reconIdMatch[1], `Deleted reconciliation #${reconIdMatch[1]}`);
+  }
+  if (pathname === '/api/reconciliations' && method === 'POST') {
+    const r = result?.reconciliation || {};
+    return make('reconcile', 'reconciliation', r.id,
+      `Completed reconciliation for ${r.accountNumber || ''} ${r.accountName || ''} through ${r.statementDate || ''} (statement balance ${fmtAuditCents(r.statementBalance)})`.replace(/\s+/g, ' ').trim());
+  }
+
+  const parts = pathname.split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    const segment = parts[1];
+    const entityType = AUDIT_ENTITY_BY_SEGMENT[segment];
+    if (entityType) {
+      const id = params?.id ?? result?.id ?? '';
+      let action = AUDIT_ACTION_BY_METHOD[method] || method.toLowerCase();
+      let suffix = '';
+      if (pathname.endsWith('/apply')) { action = 'apply'; suffix = ' (applied)'; }
+      if (segment === 'users') {
+        const email = result?.email || body?.email || '';
+        if (action === 'create') return make('create', 'user', result?.id ?? '', `Created user ${email}${result?.role ? ` (${result.role})` : ''}`);
+        if (action === 'update') return make('update', 'user', id, `Updated user ${result?.email || email || `#${id}`}${result?.role ? ` (${result.role})` : ''}`);
+        return make('delete', 'user', id, `Deleted user #${id}`);
+      }
+      const label = AUDIT_LABELS[entityType] || entityType;
+      const name = result?.name || '';
+      const verb = AUDIT_VERBS[action] || action;
+      const summary = `${verb} ${label}${name ? ` ${name}` : ''}${id && !name ? ` #${id}` : ''}${suffix}`;
+      return make(action, entityType, id, summary);
+    }
+  }
+  const segment = parts[1] || 'api';
+  return make(AUDIT_ACTION_BY_METHOD[method] || method.toLowerCase(), segment, params?.id ?? result?.id ?? '', `${method} ${pathname}`);
 }
 
 export function createServer({ service, publicDir }) {
@@ -230,6 +357,7 @@ export function createServer({ service, publicDir }) {
   }));
   route('POST', '/api/journal', async ({ body }) => service.createEntry(body));
   route('GET', '/api/journal/:id', async ({ params }) => service.getEntry(params.id));
+  route('POST', '/api/journal/:id/void', async ({ params, user }) => service.voidEntry(params.id, { userId: user.id }));
   route('DELETE', '/api/journal/:id', async ({ params }) => service.deleteEntry(params.id));
 
   // --- lists: payment terms, tax codes, customers, vendors, items (SP2)
@@ -334,6 +462,40 @@ export function createServer({ service, publicDir }) {
   // --- dashboard
   route('GET', '/api/dashboard', async () => service.dashboard());
 
+  // --- SP6: bank reconciliation, audit log, backup & restore
+  route('POST', '/api/reconciliations/preview', async ({ body }) => service.reconciliationPreview(body || {}));
+  route('GET', '/api/reconciliations', async ({ query }) => ({
+    reconciliations: await service.listReconciliations({ accountId: query.get('accountId') ?? undefined }),
+  }));
+  route('POST', '/api/reconciliations', async ({ body, user }) =>
+    service.completeReconciliation(body || {}, { userId: user.id }));
+  route('DELETE', '/api/reconciliations/:id', async ({ params }) => service.deleteReconciliation(params.id));
+
+  route('GET', '/api/audit-log', async ({ query }) => service.listAuditLog({
+    limit: query.get('limit') ?? undefined,
+    offset: query.get('offset') ?? undefined,
+    action: query.get('action') ?? undefined,
+    entityType: query.get('entityType') ?? undefined,
+  }));
+
+  route('GET', '/api/backup/export', async () => {
+    const backup = await service.exportBackup();
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    return {
+      file: {
+        filename: `openbooks-backup-${stamp}.json`,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(backup),
+      },
+    };
+  });
+  route('POST', '/api/backup/restore', async ({ body, req, setCookie, user }) => {
+    const result = await service.restoreBackup({ ...(body || {}), preferredAdminEmail: user?.email });
+    const token = await service.createSessionForUser(result.admin.id);
+    setCookie(sessionCookie(token, req));
+    return { restored: result.restored, user: result.admin };
+  });
+
   const publicRoot = path.resolve(publicDir);
 
   async function serveStatic(req, res, pathname) {
@@ -429,10 +591,31 @@ export function createServer({ service, publicDir }) {
         }
       }
 
-      const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJsonBody(req) : undefined;
+      const bodyLimit = url.pathname === '/api/backup/restore' ? 25 * 1024 * 1024 : MAX_BODY_BYTES;
+      const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJsonBody(req, bodyLimit) : undefined;
       const result = await matchedRoute.handler({
         params, query: url.searchParams, body, req, res, user, token, setCookie,
       });
+
+      // Audit trail: record every successful mutating API call (never breaks the response).
+      try {
+        const info = describeAudit({ method: req.method, pathname: url.pathname, params, body, result, sessionUser: user });
+        if (info) {
+          await service.recordAudit({
+            userId: info.actor?.id ?? null,
+            userName: info.actor?.name || '',
+            userEmail: info.actor?.email || '',
+            action: info.action,
+            entityType: info.entityType,
+            entityId: info.entityId,
+            summary: info.summary,
+            details: info.details,
+          });
+        }
+      } catch (err) {
+        console.error('audit log failed:', err.message);
+      }
+
       if (result && typeof result === 'object' && typeof result.csv === 'string') {
         const csv = result.csv;
         const filename = String(result.filename || 'report.csv').replace(/["\\\r\n]/g, '');
@@ -446,6 +629,20 @@ export function createServer({ service, publicDir }) {
         if (cookies.length) headers['Set-Cookie'] = cookies;
         res.writeHead(200, headers);
         return res.end(csv);
+      }
+      if (result && typeof result === 'object' && result.file && typeof result.file.body === 'string') {
+        const file = result.file;
+        const filename = String(file.filename || 'download.bin').replace(/["\\\r\n]/g, '');
+        const headers = {
+          'Content-Type': file.contentType || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Length': Buffer.byteLength(file.body),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (cookies.length) headers['Set-Cookie'] = cookies;
+        res.writeHead(200, headers);
+        return res.end(file.body);
       }
       return sendJson(res, 200, result ?? { ok: true }, cookies);
     } catch (err) {

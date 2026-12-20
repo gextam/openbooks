@@ -89,6 +89,10 @@ const SCHEMA = [
     memo VARCHAR(500) NOT NULL DEFAULT '',
     reference VARCHAR(120) NOT NULL DEFAULT '',
     source VARCHAR(40) NOT NULL DEFAULT 'manual',
+    voided_at DATETIME NULL,
+    voided_by INT UNSIGNED NULL,
+    reversal_entry_id INT UNSIGNED NULL,
+    reverses_entry_id INT UNSIGNED NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uq_entries_no (entry_no),
     KEY idx_entries_date (date)
@@ -394,6 +398,48 @@ const SCHEMA = [
     summary JSON NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // ------------------------------------------------------ SP6: audit & banking
+  `CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id INT UNSIGNED NULL,
+    user_name VARCHAR(120) NOT NULL DEFAULT '',
+    user_email VARCHAR(190) NOT NULL DEFAULT '',
+    action VARCHAR(60) NOT NULL,
+    entity_type VARCHAR(60) NOT NULL DEFAULT '',
+    entity_id VARCHAR(60) NOT NULL DEFAULT '',
+    summary VARCHAR(500) NOT NULL DEFAULT '',
+    details JSON NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_audit_created (created_at),
+    KEY idx_audit_entity (entity_type, entity_id),
+    KEY idx_audit_action (action),
+    KEY idx_audit_user (user_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  `CREATE TABLE IF NOT EXISTS bank_reconciliations (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_id INT UNSIGNED NOT NULL,
+    statement_date DATE NOT NULL,
+    statement_balance BIGINT NOT NULL,
+    beginning_balance BIGINT NOT NULL DEFAULT 0,
+    status ENUM('completed') NOT NULL DEFAULT 'completed',
+    created_by INT UNSIGNED NULL,
+    completed_by INT UNSIGNED NULL,
+    completed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_recon_account (account_id, statement_date),
+    CONSTRAINT fk_recon_account FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  `CREATE TABLE IF NOT EXISTS bank_reconciliation_items (
+    reconciliation_id INT UNSIGNED NOT NULL,
+    journal_line_id INT UNSIGNED NOT NULL,
+    PRIMARY KEY (reconciliation_id, journal_line_id),
+    UNIQUE KEY uq_recon_item_line (journal_line_id),
+    CONSTRAINT fk_recon_items_recon FOREIGN KEY (reconciliation_id) REFERENCES bank_reconciliations(id) ON DELETE CASCADE,
+    CONSTRAINT fk_recon_items_line FOREIGN KEY (journal_line_id) REFERENCES journal_lines(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 
 // Default payment terms seeded on first run.
@@ -488,6 +534,20 @@ export async function openDb(config = loadConfig()) {
 
 export async function migrate(pool) {
   for (const ddl of SCHEMA) await pool.query(ddl);
+  // Additive migrations for databases created by earlier versions.
+  await ensureColumn(pool, 'journal_entries', 'voided_at', 'DATETIME NULL');
+  await ensureColumn(pool, 'journal_entries', 'voided_by', 'INT UNSIGNED NULL');
+  await ensureColumn(pool, 'journal_entries', 'reversal_entry_id', 'INT UNSIGNED NULL');
+  await ensureColumn(pool, 'journal_entries', 'reverses_entry_id', 'INT UNSIGNED NULL');
+}
+
+async function ensureColumn(pool, table, column, ddl) {
+  const [rows] = await pool.query(
+    `SELECT COUNT(*) AS n FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    [table, column]
+  );
+  if (Number(rows[0].n) === 0) await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${ddl}`);
 }
 
 export async function seed(pool) {

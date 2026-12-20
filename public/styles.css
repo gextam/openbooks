@@ -916,3 +916,22 @@ label.checkbox input { width: 16px; height: 16px; }
 .role-row { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; line-height: 1.5; }
 .role-row .badge { min-width: 86px; justify-content: center; flex: 0 0 auto; }
 body[data-role="viewer"] .page-head .head-actions .btn { display: none; }
+
+/* ============================================== SP6: reconciliation & backup */
+.recon-form-grid { grid-template-columns: 1fr 1fr 1fr auto; align-items: end; }
+.recon-form-actions { display: flex; align-items: flex-end; }
+.recon-summary { margin: 4px 0 10px; }
+.recon-help { margin-bottom: 14px; }
+.recon-table td { vertical-align: middle; }
+.recon-table tr.recon-selected td { background: var(--green-soft); }
+.recon-table tbody tr.recon-selected:hover td { background: #e3fbef; }
+.recon-table input[type="checkbox"] { width: 16px; height: 16px; cursor: pointer; }
+.recon-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 16px; }
+.recon-actions .btn { min-width: 190px; }
+.backup-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+.backup-upload { cursor: pointer; display: inline-flex; align-items: center; }
+.entry.voided .entry-memo { text-decoration: line-through; color: var(--muted); }
+@media (max-width: 760px) {
+  .recon-form-grid { grid-template-columns: 1fr; }
+  .recon-form-actions .btn { width: 100%; }
+}
