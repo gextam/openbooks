@@ -1,0 +1,18 @@
+{
+  "name": "openbooks",
+  "version": "0.2.0",
+  "description": "OpenBooks — a basic QuickBooks-style double-entry accounting app with QuickBooks data import, user roles and company setup",
+  "type": "module",
+  "private": true,
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test --test-concurrency=1 test/"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "dependencies": {
+    "mysql2": "^3.27.0"
+  }
+}

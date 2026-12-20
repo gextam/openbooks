@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenBooks</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231d4ed8'/%3E%3Ctext x='16' y='23' font-family='Georgia,serif' font-size='20' font-weight='700' text-anchor='middle' fill='white'%3EO%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button type="button" class="brand" id="brand-home" title="Back to start">
+        <div class="logo">O</div>
+        <div>
+          <h1>OpenBooks</h1>
+          <p class="tagline"><span id="company-name">Loading…</span> · Double-entry accounting</p>
+        </div>
+      </button>
+      <div class="topbar-right">
+        <nav id="nav" class="nav" hidden>
+          <button data-tab="dashboard" class="active">Dashboard</button>
+          <button data-tab="accounts">Chart of Accounts</button>
+          <button data-tab="journal">Journal</button>
+          <button data-tab="customers">Customers</button>
+          <button data-tab="vendors">Vendors</button>
+          <button data-tab="items">Items</button>
+          <button data-tab="invoices">Invoices</button>
+          <button data-tab="bills">Bills</button>
+          <button data-tab="payments">Payments</button>
+          <button data-tab="reports">Reports</button>
+          <button data-tab="import">Import</button>
+          <button data-tab="users">Users</button>
+          <button data-tab="settings">Settings</button>
+        </nav>
+        <div id="user-box" class="user-box" hidden>
+          <span id="user-chip" class="user-chip"></span>
+          <button type="button" class="btn ghost small" id="change-password-btn">Change password</button>
+          <button type="button" class="btn ghost small" id="logout-btn">Sign out</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="view" class="view"></main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <dialog id="account-dialog" class="dialog">
+    <form id="account-form" novalidate>
+      <h2 id="account-dialog-title">New Account</h2>
+      <div class="form-grid">
+        <label>Number
+          <input id="account-number" required maxlength="20" placeholder="e.g. 1020" autocomplete="off">
+        </label>
+        <label>Name
+          <input id="account-name" required maxlength="120" placeholder="e.g. Business Checking" autocomplete="off">
+        </label>
+        <label>Type
+          <select id="account-type" required></select>
+        </label>
+        <label>Detail type
+          <select id="account-subtype"></select>
+        </label>
+        <label class="full">Description
+          <input id="account-description" maxlength="500" placeholder="Optional description" autocomplete="off">
+        </label>
+        <label class="checkbox" id="account-active-wrap">
+          <input type="checkbox" id="account-active" checked> Active
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" id="account-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="account-save">Save account</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="customer-dialog" class="dialog wide">
+    <form id="customer-form" novalidate>
+      <h2 id="customer-dialog-title">New Customer</h2>
+      <div class="form-grid">
+        <label>Display name *
+          <input id="cust-name" maxlength="160" placeholder="e.g. Acme Corp" autocomplete="off">
+        </label>
+        <label>Company name
+          <input id="cust-company" maxlength="160" autocomplete="off">
+        </label>
+        <label>Email
+          <input id="cust-email" type="email" maxlength="160" autocomplete="off">
+        </label>
+        <label>Phone
+          <input id="cust-phone" maxlength="60" autocomplete="off">
+        </label>
+        <label>Payment terms
+          <select id="cust-terms"></select>
+        </label>
+        <label class="checkbox" id="cust-active-wrap">
+          <input type="checkbox" id="cust-active" checked> Active
+        </label>
+        <label class="full">Billing address
+          <textarea id="cust-billing" rows="2" maxlength="500"></textarea>
+        </label>
+        <label class="full">Shipping address
+          <textarea id="cust-shipping" rows="2" maxlength="500"></textarea>
+        </label>
+        <label class="full">Notes
+          <input id="cust-notes" maxlength="1000" autocomplete="off">
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="customer-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="customer-save">Save customer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="vendor-dialog" class="dialog wide">
+    <form id="vendor-form" novalidate>
+      <h2 id="vendor-dialog-title">New Vendor</h2>
+      <div class="form-grid">
+        <label>Display name *
+          <input id="vend-name" maxlength="160" placeholder="e.g. City Power &amp; Light" autocomplete="off">
+        </label>
+        <label>Company name
+          <input id="vend-company" maxlength="160" autocomplete="off">
+        </label>
+        <label>Email
+          <input id="vend-email" type="email" maxlength="160" autocomplete="off">
+        </label>
+        <label>Phone
+          <input id="vend-phone" maxlength="60" autocomplete="off">
+        </label>
+        <label>Payment terms
+          <select id="vend-terms"></select>
+        </label>
+        <label class="checkbox" id="vend-active-wrap">
+          <input type="checkbox" id="vend-active" checked> Active
+        </label>
+        <label class="full">Address
+          <textarea id="vend-address" rows="2" maxlength="500"></textarea>
+        </label>
+        <label class="full">Notes
+          <input id="vend-notes" maxlength="1000" autocomplete="off">
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="vendor-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="vendor-save">Save vendor</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="item-dialog" class="dialog wide">
+    <form id="item-form" novalidate>
+      <h2 id="item-dialog-title">New Item</h2>
+      <div class="form-grid">
+        <label class="full">Name *
+          <input id="item-name" maxlength="160" placeholder="e.g. Consulting — hourly" autocomplete="off">
+        </label>
+        <label>Type
+          <select id="item-type"></select>
+        </label>
+        <label>SKU
+          <input id="item-sku" maxlength="60" autocomplete="off">
+        </label>
+        <label>Sales price
+          <input id="item-price" inputmode="decimal" placeholder="0.00" autocomplete="off">
+        </label>
+        <label>Purchase cost
+          <input id="item-cost" inputmode="decimal" placeholder="0.00" autocomplete="off">
+        </label>
+        <label>Income account
+          <select id="item-income"></select>
+        </label>
+        <label>Expense / COGS account
+          <select id="item-expense"></select>
+        </label>
+        <label>Tax code
+          <select id="item-tax"></select>
+        </label>
+        <label class="checkbox" id="item-active-wrap">
+          <input type="checkbox" id="item-active" checked> Active
+        </label>
+        <label class="full">Description
+          <input id="item-desc" maxlength="500" autocomplete="off">
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="item-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="item-save">Save item</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SP3: invoice / credit memo dialog (shared) -->
+  <dialog id="sale-dialog" class="dialog xwide">
+    <form id="sale-form" novalidate>
+      <h2 id="sale-dialog-title">New Invoice</h2>
+      <div class="form-grid">
+        <label>Customer *
+          <select id="sale-customer"></select>
+        </label>
+        <label>Date *
+          <input type="date" id="sale-date" required>
+        </label>
+        <label id="sale-due-wrap">Due date
+          <input type="date" id="sale-due">
+          <span class="hint">Leave blank to use the customer's payment terms</span>
+        </label>
+        <label class="full">Memo
+          <input id="sale-memo" maxlength="500" placeholder="Optional note shown on reports" autocomplete="off">
+        </label>
+      </div>
+      <div class="report-table-wrap lines-wrap">
+        <table class="table line-table">
+          <thead>
+            <tr>
+              <th style="width:19%">Item</th>
+              <th>Description</th>
+              <th class="num" style="width:78px">Qty</th>
+              <th class="num" style="width:104px">Rate</th>
+              <th style="width:132px">Tax</th>
+              <th class="num" style="width:96px">Amount</th>
+              <th style="width:32px"></th>
+            </tr>
+          </thead>
+          <tbody id="sale-lines"></tbody>
+        </table>
+      </div>
+      <div class="line-footer">
+        <button type="button" class="btn ghost small" id="sale-add-line">+ Add line</button>
+        <div class="totals">
+          <div><span>Subtotal</span><strong id="sale-subtotal">$0.00</strong></div>
+          <div><span>Tax</span><strong id="sale-tax">$0.00</strong></div>
+          <div class="grand"><span>Total</span><strong id="sale-total">$0.00</strong></div>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="sale-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="sale-save">Save invoice</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SP3: bill dialog -->
+  <dialog id="bill-dialog" class="dialog xwide">
+    <form id="bill-form" novalidate>
+      <h2>New Bill</h2>
+      <div class="form-grid">
+        <label>Vendor *
+          <select id="bill-vendor"></select>
+        </label>
+        <label>Date *
+          <input type="date" id="bill-date" required>
+        </label>
+        <label>Due date
+          <input type="date" id="bill-due">
+          <span class="hint">Leave blank to use the vendor's payment terms</span>
+        </label>
+        <label class="full">Memo
+          <input id="bill-memo" maxlength="500" placeholder="Optional note shown on reports" autocomplete="off">
+        </label>
+      </div>
+      <div class="report-table-wrap lines-wrap">
+        <table class="table line-table">
+          <thead>
+            <tr>
+              <th style="width:15%">Item (optional)</th>
+              <th style="width:19%">Expense account</th>
+              <th>Description</th>
+              <th class="num" style="width:74px">Qty</th>
+              <th class="num" style="width:100px">Unit cost</th>
+              <th class="num" style="width:96px">Amount</th>
+              <th style="width:32px"></th>
+            </tr>
+          </thead>
+          <tbody id="bill-lines"></tbody>
+        </table>
+      </div>
+      <div class="line-footer">
+        <button type="button" class="btn ghost small" id="bill-add-line">+ Add line</button>
+        <div class="totals">
+          <div class="grand"><span>Total</span><strong id="bill-total">$0.00</strong></div>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="bill-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="bill-save">Save bill</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SP3: customer payment dialog -->
+  <dialog id="payment-dialog" class="dialog wide">
+    <form id="payment-form" novalidate>
+      <h2>Receive Customer Payment</h2>
+      <div class="form-grid">
+        <label>Customer *
+          <select id="pay-customer"></select>
+        </label>
+        <label>Date *
+          <input type="date" id="pay-date" required>
+        </label>
+        <label>Payment method
+          <select id="pay-method"></select>
+        </label>
+        <label>Reference (check #, etc.)
+          <input id="pay-reference" maxlength="120" autocomplete="off">
+        </label>
+        <label>Deposit to *
+          <select id="pay-account"></select>
+        </label>
+        <label>Amount received *
+          <input id="pay-amount" inputmode="decimal" placeholder="0.00" autocomplete="off">
+        </label>
+      </div>
+      <div class="alloc-section">
+        <div class="alloc-head">
+          <h3>Apply to open invoices <span class="muted small">optional — any remainder stays as unapplied credit</span></h3>
+          <button type="button" class="btn link small" id="pay-auto">Apply oldest first</button>
+        </div>
+        <div id="pay-invoices" class="alloc-list"></div>
+      </div>
+      <div class="line-footer">
+        <div></div>
+        <span class="badge grey" id="pay-alloc-summary">No invoices applied</span>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="payment-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="pay-save">Save payment</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SP3: bill payment dialog -->
+  <dialog id="bill-payment-dialog" class="dialog wide">
+    <form id="bill-payment-form" novalidate>
+      <h2>Pay Vendor Bills</h2>
+      <div class="form-grid">
+        <label>Vendor *
+          <select id="bpay-vendor"></select>
+        </label>
+        <label>Date *
+          <input type="date" id="bpay-date" required>
+        </label>
+        <label>Payment method
+          <select id="bpay-method"></select>
+        </label>
+        <label>Reference (check #, etc.)
+          <input id="bpay-reference" maxlength="120" autocomplete="off">
+        </label>
+        <label class="full">Pay from *
+          <select id="bpay-account"></select>
+        </label>
+      </div>
+      <div class="alloc-section">
+        <div class="alloc-head">
+          <h3>Bills to pay <span class="muted small">enter an amount for each bill — their total is the payment amount</span></h3>
+          <button type="button" class="btn link small" id="bpay-fill-all">Pay all in full</button>
+        </div>
+        <div id="bpay-bills" class="alloc-list"></div>
+      </div>
+      <div class="line-footer">
+        <div></div>
+        <span class="badge grey" id="bpay-alloc-summary">$0.00</span>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="bill-payment-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="bpay-save">Save bill payment</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SP3: apply credit / unapplied payment to invoices -->
+  <dialog id="apply-dialog" class="dialog wide">
+    <form id="apply-form" novalidate>
+      <h2 id="apply-dialog-title">Apply Customer Credit</h2>
+      <p class="muted small" id="apply-dialog-sub"></p>
+      <label id="apply-source-wrap" style="margin-top:12px">Credit to apply
+        <select id="apply-source"></select>
+      </label>
+      <div class="alloc-section">
+        <div class="alloc-head">
+          <h3>Open invoices</h3>
+          <button type="button" class="btn link small" id="apply-auto">Apply oldest first</button>
+        </div>
+        <div id="apply-invoices" class="alloc-list"></div>
+      </div>
+      <div class="dialog-actions">
+        <span class="badge grey" id="apply-summary" style="margin-right:auto">$0.00</span>
+        <button type="button" class="btn ghost" data-close-dialog="apply-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="apply-save">Apply</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SP3: read-only viewer for an invoice / credit memo / bill / payment -->
+  <dialog id="view-dialog" class="dialog xwide">
+    <div id="view-body"></div>
+  </dialog>
+
+  <!-- user management & account dialogs -->
+  <dialog id="user-dialog" class="dialog wide">
+    <form id="user-form" novalidate>
+      <h2 id="user-dialog-title">Add user</h2>
+      <div class="form-grid">
+        <label>Full name *
+          <input id="user-name" maxlength="120" required autocomplete="off">
+        </label>
+        <label>Email *
+          <input id="user-email" type="email" maxlength="190" required autocomplete="off">
+        </label>
+        <label>Role *
+          <select id="user-role"></select>
+          <span class="hint" id="user-role-hint"></span>
+        </label>
+        <label class="checkbox" id="user-active-wrap">
+          <input type="checkbox" id="user-active" checked> Active
+        </label>
+        <label>Password <span id="user-password-label">*</span>
+          <input id="user-password" type="password" maxlength="200" autocomplete="new-password">
+        </label>
+        <label>Confirm password
+          <input id="user-password2" type="password" maxlength="200" autocomplete="new-password">
+        </label>
+      </div>
+      <p class="hint" id="user-form-hint"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="user-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="user-save">Save user</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="password-dialog" class="dialog">
+    <form id="password-form" novalidate>
+      <h2>Change Password</h2>
+      <div class="form-grid">
+        <label class="full">Current password
+          <input id="pw-current" type="password" maxlength="200" required autocomplete="current-password">
+        </label>
+        <label class="full">New password (at least 8 characters)
+          <input id="pw-new" type="password" maxlength="200" required autocomplete="new-password">
+        </label>
+        <label class="full">Confirm new password
+          <input id="pw-confirm" type="password" maxlength="200" required autocomplete="new-password">
+        </label>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn ghost" data-close-dialog="password-dialog">Cancel</button>
+        <button type="submit" class="btn primary" id="pw-save">Update password</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

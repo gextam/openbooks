@@ -1,0 +1,9 @@
+{
+  "mysql": {
+    "host": "66.94.123.79",
+    "port": 3306,
+    "user": "ledgerlite",
+    "password": "CHANGE_ME",
+    "database": "ledgerlite"
+  }
+}
