@@ -935,3 +935,12 @@ body[data-role="viewer"] .page-head .head-actions .btn { display: none; }
   .recon-form-grid { grid-template-columns: 1fr; }
   .recon-form-actions .btn { width: 100%; }
 }
+
+/* ================================================== SP6: attachments */
+.entry-attachments { margin-top: 10px; display: flex; justify-content: flex-end; }
+.attach-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.attach-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.attach-info { min-width: 0; }
+.attach-name { font-weight: 600; word-break: break-word; }
+.attach-upload { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--border); }
+.attach-upload input[type="file"] { max-width: 100%; }

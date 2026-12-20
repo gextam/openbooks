@@ -145,6 +145,7 @@ async function init() {
     bindListDialogs();
     bindAuthControls();
     bindUserDialogs();
+    bindAttachments();
     await showLanding();
   } catch (err) {
     $('#view').innerHTML = `<div class="card error-card">Could not load OpenBooks: ${esc(err.message)}</div>`;
@@ -584,6 +585,9 @@ function renderEntryList(entries) {
           </tbody>
         </table>
         ${actions}
+        <div class="entry-attachments">
+          <button type="button" class="btn ghost small" data-attachments="journal_entry:${e.id}" data-attachments-label="Journal entry #${e.entryNo}">Attachments</button>
+        </div>
       </div>
     </details>`;
   }).join('');
@@ -1354,6 +1358,7 @@ async function renderCustomers(view) {
                 <td>${c.termsName ? esc(c.termsName) : '<span class="muted">—</span>'}</td>
                 <td>${c.isActive ? '<span class="badge green">Active</span>' : '<span class="badge grey">Inactive</span>'}</td>
                 <td class="actions">
+                  <button class="btn link" data-attachments="customer:${c.id}" data-attachments-label="Customer — ${esc(c.name)}">Files</button>
                   <button class="btn link" data-edit-customer="${c.id}">Edit</button>
                   <button class="btn link danger" data-del-customer="${c.id}">Delete</button>
                 </td>
@@ -1468,6 +1473,7 @@ async function renderVendors(view) {
                 <td>${v.termsName ? esc(v.termsName) : '<span class="muted">—</span>'}</td>
                 <td>${v.isActive ? '<span class="badge green">Active</span>' : '<span class="badge grey">Inactive</span>'}</td>
                 <td class="actions">
+                  <button class="btn link" data-attachments="vendor:${v.id}" data-attachments-label="Vendor — ${esc(v.name)}">Files</button>
                   <button class="btn link" data-edit-vendor="${v.id}">Edit</button>
                   <button class="btn link danger" data-del-vendor="${v.id}">Delete</button>
                 </td>
@@ -1622,6 +1628,7 @@ async function renderItems(view) {
                 <td class="num">${money(it.cost)}</td>
                 <td>${it.isActive ? '<span class="badge green">Active</span>' : '<span class="badge grey">Inactive</span>'}</td>
                 <td class="actions">
+                  <button class="btn link" data-attachments="item:${it.id}" data-attachments-label="Item — ${esc(it.name)}">Files</button>
                   <button class="btn link" data-edit-item="${it.id}">Edit</button>
                   <button class="btn link danger" data-del-item="${it.id}">Delete</button>
                 </td>
@@ -2414,6 +2421,7 @@ async function openInvoiceView(id) {
       ${journalEntryHtml(inv.journalEntry)}
       <div class="dialog-actions">
         <button type="button" class="btn ghost" data-view-close>Close</button>
+        <button type="button" class="btn ghost" data-attachments="invoice:${inv.id}" data-attachments-label="Invoice ${esc(inv.number)}">Attachments</button>
         ${canSettle ? '<button type="button" class="btn" id="view-apply-btn">Apply credit / payment</button>' : ''}
         ${canSettle ? '<button type="button" class="btn primary" id="view-pay-btn">Record payment</button>' : ''}
       </div>`);
@@ -2468,6 +2476,7 @@ async function openCreditMemoView(id) {
       ${journalEntryHtml(cm.journalEntry)}
       <div class="dialog-actions">
         <button type="button" class="btn ghost" data-view-close>Close</button>
+        <button type="button" class="btn ghost" data-attachments="credit_memo:${cm.id}" data-attachments-label="Credit memo ${esc(cm.number)}">Attachments</button>
         <button type="button" class="btn danger" id="view-delete-btn">Delete credit memo</button>
         ${cm.balance > 0 ? '<button type="button" class="btn primary" id="view-apply-btn">Apply to invoices</button>' : ''}
       </div>`);
@@ -2762,6 +2771,7 @@ async function openBillView(id) {
       ${journalEntryHtml(bill.journalEntry)}
       <div class="dialog-actions">
         <button type="button" class="btn ghost" data-view-close>Close</button>
+        <button type="button" class="btn ghost" data-attachments="bill:${bill.id}" data-attachments-label="Bill ${esc(bill.number)}">Attachments</button>
         ${bill.paidTotal === 0 ? '<button type="button" class="btn danger" id="view-delete-btn">Delete bill</button>' : ''}
         ${bill.balance > 0 ? '<button type="button" class="btn primary" id="view-pay-btn">Pay bill</button>' : ''}
       </div>`);
@@ -2961,6 +2971,7 @@ async function openPaymentView(id) {
       ${journalEntryHtml(p.journalEntry)}
       <div class="dialog-actions">
         <button type="button" class="btn ghost" data-view-close>Close</button>
+        <button type="button" class="btn ghost" data-attachments="payment:${p.id}" data-attachments-label="Payment ${esc(p.number)}">Attachments</button>
         <button type="button" class="btn danger" id="view-delete-btn">Delete payment</button>
         ${p.unapplied > 0 ? '<button type="button" class="btn primary" id="view-apply-btn">Apply to invoices</button>' : ''}
       </div>`);
@@ -3011,6 +3022,7 @@ async function openBillPaymentView(id) {
       ${journalEntryHtml(p.journalEntry)}
       <div class="dialog-actions">
         <button type="button" class="btn ghost" data-view-close>Close</button>
+        <button type="button" class="btn ghost" data-attachments="bill_payment:${p.id}" data-attachments-label="Bill payment ${esc(p.number)}">Attachments</button>
         <button type="button" class="btn danger" id="view-delete-btn">Delete bill payment</button>
       </div>`);
     const body = $('#view-body');
@@ -5301,6 +5313,131 @@ async function renderAudit(view) {
       </table>`}
     </div>`;
   applySearch('audit-search', 'audit-table');
+}
+
+// ============================================================ SP6: attachments
+const ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024;
+const ATTACHMENT_ENTITY_LABELS = {
+  journal_entry: 'Journal entry', invoice: 'Invoice', credit_memo: 'Credit memo', bill: 'Bill',
+  payment: 'Payment', bill_payment: 'Bill payment', customer: 'Customer', vendor: 'Vendor', item: 'Item',
+};
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Could not read "${file.name}"`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function bindAttachments() {
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest?.('[data-attachments]');
+    if (!btn) return;
+    const [entityType, rawId] = String(btn.dataset.attachments || '').split(':');
+    const entityId = Number(rawId);
+    if (!entityType || !entityId) return;
+    e.preventDefault();
+    openAttachmentsDialog(entityType, entityId, btn.dataset.attachmentsLabel || '');
+  });
+}
+
+async function openAttachmentsDialog(entityType, entityId, label) {
+  const dlg = $('#view-dialog');
+  if (dlg?.open) dlg.close();
+  const title = label || `${ATTACHMENT_ENTITY_LABELS[entityType] || entityType} #${entityId}`;
+  showViewDialog(`
+    <div class="view-head">
+      <div>
+        <h2>Attachments</h2>
+        <div class="view-meta"><span>${esc(title)}</span></div>
+      </div>
+    </div>
+    <div id="attach-area"><div class="loading">Loading…</div></div>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost" data-view-close>Close</button>
+    </div>`);
+  const body = $('#view-body');
+  const writable = canWrite();
+
+  async function refresh() {
+    const area = $('#attach-area', body);
+    if (!area) return;
+    try {
+      const data = await api(`/api/attachments?entityType=${encodeURIComponent(entityType)}&entityId=${encodeURIComponent(entityId)}`);
+      const list = data.attachments || [];
+      area.innerHTML = `
+        <div class="attach-list">
+          ${list.length ? list.map((a) => `<div class="attach-row">
+            <div class="attach-info">
+              <a class="attach-name" href="${esc(a.downloadUrl)}" download="${esc(a.filename)}">${esc(a.filename)}</a>
+              <div class="muted small">${formatBytes(a.sizeBytes)}${a.uploadedByName ? ` · uploaded by ${esc(a.uploadedByName)}` : ''}${a.createdAt ? ` · ${esc(a.createdAt)}` : ''}</div>
+            </div>
+            ${writable ? `<button type="button" class="btn link danger" data-del-attachment="${a.id}" data-attachment-name="${esc(a.filename)}">Remove</button>` : ''}
+          </div>`).join('') : '<div class="empty">No attachments yet.</div>'}
+        </div>
+        ${writable ? `
+        <div class="attach-upload">
+          <input type="file" id="attach-input" multiple>
+          <button type="button" class="btn primary" id="attach-upload-btn">Upload files</button>
+          <span class="muted small">Up to 5 MB per file · 20 attachments per item</span>
+        </div>` : '<p class="muted small">Read-only role — you can view and download attachments, but not upload or remove them.</p>'}`;
+
+      $$('[data-del-attachment]', area).forEach((btn) => btn.addEventListener('click', async () => {
+        if (!confirm(`Remove attachment "${btn.dataset.attachmentName}"? This cannot be undone.`)) return;
+        try {
+          await api(`/api/attachments/${btn.dataset.delAttachment}`, { method: 'DELETE' });
+          toast('Attachment removed', 'success');
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+        await refresh();
+      }));
+
+      const input = $('#attach-input', area);
+      const uploadBtn = $('#attach-upload-btn', area);
+      if (uploadBtn) uploadBtn.addEventListener('click', async () => {
+        const files = [...(input?.files || [])];
+        if (!files.length) { toast('Choose one or more files first', 'error'); return; }
+        uploadBtn.disabled = true;
+        uploadBtn.textContent = 'Uploading…';
+        let ok = 0;
+        let failed = '';
+        for (const file of files) {
+          if (file.size === 0) { failed = `"${file.name}" is empty`; continue; }
+          if (file.size > ATTACHMENT_MAX_BYTES) { failed = `"${file.name}" is larger than 5 MB`; continue; }
+          try {
+            const dataBase64 = await fileToBase64(file);
+            await api('/api/attachments', {
+              method: 'POST',
+              body: {
+                entityType, entityId, filename: file.name,
+                mimeType: file.type || 'application/octet-stream', dataBase64,
+              },
+            });
+            ok += 1;
+          } catch (err) {
+            failed = err.message;
+            break;
+          }
+        }
+        if (ok) toast(`${plural(ok, 'attachment')} uploaded`, 'success');
+        if (failed) toast(failed, 'error');
+        await refresh();
+      });
+    } catch (err) {
+      area.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    }
+  }
+  await refresh();
 }
 
 init();

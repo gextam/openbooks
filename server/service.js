@@ -12,6 +12,17 @@ import {
   ROLES, ROLE_VALUES, EMAIL_RE, SESSION_TTL_DAYS, normalizeEmail, hashPassword, verifyPassword,
   generateSessionToken, hashSessionToken, passwordProblem,
 } from './auth.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+  ATTACHMENT_ENTITY_TYPES, ATTACHMENT_ENTITY_TABLE, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_ENTITY,
+  isSupportedEntityType, sanitizeAttachmentName, normalizeMimeType, storedExtension, isSafeStoredName,
+  formatFileSize,
+} from './attachments.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export class AppError extends Error {
   constructor(status, message) {
@@ -431,10 +442,14 @@ function toEntryLine(row) {
   };
 }
 
-export function createService(db) {
+export function createService(db, { dataDir } = {}) {
   const one = async (sql, params = []) => (await db.query(sql, params))[0][0];
   const all = async (sql, params = []) => (await db.query(sql, params))[0];
   const run = async (sql, params = []) => (await db.query(sql, params))[0];
+  const attachmentsDir = path.resolve(
+    dataDir || process.env.OPENBOOKS_DATA_DIR || process.env.LEDGERLITE_DATA_DIR || path.join(__dirname, '..', 'data'),
+    'attachments'
+  );
 
   // ------------------------------------------------- transaction primitives
   /**
@@ -941,6 +956,7 @@ export function createService(db) {
       );
     }
     await run('DELETE FROM journal_entries WHERE id = ?', [entry.id]);
+    await deleteAttachmentsFor('journal_entry', entry.id);
     return { deleted: true };
   }
 
@@ -1243,6 +1259,7 @@ export function createService(db) {
       throw new AppError(409, 'Customer has transactions and cannot be deleted. Deactivate the customer instead.');
     }
     await run('DELETE FROM customers WHERE id = ?', [existing.id]);
+    await deleteAttachmentsFor('customer', existing.id);
     return { deleted: true };
   }
 
@@ -1309,6 +1326,7 @@ export function createService(db) {
       throw new AppError(409, 'Vendor has transactions and cannot be deleted. Deactivate the vendor instead.');
     }
     await run('DELETE FROM vendors WHERE id = ?', [existing.id]);
+    await deleteAttachmentsFor('vendor', existing.id);
     return { deleted: true };
   }
 
@@ -1434,6 +1452,7 @@ export function createService(db) {
       throw new AppError(409, 'Item is used by transactions and cannot be deleted. Deactivate the item instead.');
     }
     await run('DELETE FROM items WHERE id = ?', [existing.id]);
+    await deleteAttachmentsFor('item', existing.id);
     return { deleted: true };
   }
 
@@ -1659,6 +1678,7 @@ export function createService(db) {
 
   async function deleteInvoice(id) {
     const conn = await db.getConnection();
+    let removed = null;
     try {
       await conn.beginTransaction();
       const [[invoice]] = await conn.query('SELECT * FROM invoices WHERE id = ? FOR UPDATE', [Number(id)]);
@@ -1674,11 +1694,16 @@ export function createService(db) {
       await conn.query('DELETE FROM invoices WHERE id = ?', [invoice.id]);
       await conn.query('DELETE FROM journal_entries WHERE id = ?', [invoice.journal_entry_id]);
       await conn.commit();
+      removed = { entityId: invoice.id, journalEntryId: invoice.journal_entry_id };
     } catch (err) {
       await conn.rollback().catch(() => {});
       throw err;
     } finally {
       conn.release();
+    }
+    if (removed) {
+      await deleteAttachmentsFor('invoice', removed.entityId);
+      await deleteAttachmentsFor('journal_entry', removed.journalEntryId);
     }
     return { deleted: true };
   }
@@ -1837,6 +1862,7 @@ export function createService(db) {
 
   async function deleteCreditMemo(id) {
     const conn = await db.getConnection();
+    let removed = null;
     try {
       await conn.beginTransaction();
       const [[memo]] = await conn.query('SELECT * FROM credit_memos WHERE id = ? FOR UPDATE', [Number(id)]);
@@ -1849,11 +1875,16 @@ export function createService(db) {
       for (const row of apps) await refreshInvoice(conn, Number(row.invoice_id));
       await conn.query('DELETE FROM journal_entries WHERE id = ?', [memo.journal_entry_id]);
       await conn.commit();
+      removed = { entityId: memo.id, journalEntryId: memo.journal_entry_id };
     } catch (err) {
       await conn.rollback().catch(() => {});
       throw err;
     } finally {
       conn.release();
+    }
+    if (removed) {
+      await deleteAttachmentsFor('credit_memo', removed.entityId);
+      await deleteAttachmentsFor('journal_entry', removed.journalEntryId);
     }
     return { deleted: true };
   }
@@ -2045,6 +2076,7 @@ export function createService(db) {
 
   async function deleteBill(id) {
     const conn = await db.getConnection();
+    let removed = null;
     try {
       await conn.beginTransaction();
       const [[bill]] = await conn.query('SELECT * FROM bills WHERE id = ? FOR UPDATE', [Number(id)]);
@@ -2059,11 +2091,16 @@ export function createService(db) {
       await conn.query('DELETE FROM bills WHERE id = ?', [bill.id]);
       await conn.query('DELETE FROM journal_entries WHERE id = ?', [bill.journal_entry_id]);
       await conn.commit();
+      removed = { entityId: bill.id, journalEntryId: bill.journal_entry_id };
     } catch (err) {
       await conn.rollback().catch(() => {});
       throw err;
     } finally {
       conn.release();
+    }
+    if (removed) {
+      await deleteAttachmentsFor('bill', removed.entityId);
+      await deleteAttachmentsFor('journal_entry', removed.journalEntryId);
     }
     return { deleted: true };
   }
@@ -2225,6 +2262,7 @@ export function createService(db) {
 
   async function deletePayment(id) {
     const conn = await db.getConnection();
+    let removed = null;
     try {
       await conn.beginTransaction();
       const [[payment]] = await conn.query('SELECT * FROM payments WHERE id = ? FOR UPDATE', [Number(id)]);
@@ -2237,11 +2275,16 @@ export function createService(db) {
       for (const row of apps) await refreshInvoice(conn, Number(row.invoice_id));
       await conn.query('DELETE FROM journal_entries WHERE id = ?', [payment.journal_entry_id]);
       await conn.commit();
+      removed = { entityId: payment.id, journalEntryId: payment.journal_entry_id };
     } catch (err) {
       await conn.rollback().catch(() => {});
       throw err;
     } finally {
       conn.release();
+    }
+    if (removed) {
+      await deleteAttachmentsFor('payment', removed.entityId);
+      await deleteAttachmentsFor('journal_entry', removed.journalEntryId);
     }
     return { deleted: true };
   }
@@ -2349,6 +2392,7 @@ export function createService(db) {
 
   async function deleteBillPayment(id) {
     const conn = await db.getConnection();
+    let removed = null;
     try {
       await conn.beginTransaction();
       const [[payment]] = await conn.query('SELECT * FROM bill_payments WHERE id = ? FOR UPDATE', [Number(id)]);
@@ -2361,11 +2405,16 @@ export function createService(db) {
       for (const row of apps) await refreshBill(conn, Number(row.bill_id));
       await conn.query('DELETE FROM journal_entries WHERE id = ?', [payment.journal_entry_id]);
       await conn.commit();
+      removed = { entityId: payment.id, journalEntryId: payment.journal_entry_id };
     } catch (err) {
       await conn.rollback().catch(() => {});
       throw err;
     } finally {
       conn.release();
+    }
+    if (removed) {
+      await deleteAttachmentsFor('bill_payment', removed.entityId);
+      await deleteAttachmentsFor('journal_entry', removed.journalEntryId);
     }
     return { deleted: true };
   }
@@ -3736,7 +3785,7 @@ export function createService(db) {
   // Children are listed before the tables they reference so the reset inside
   // the setup transaction never violates a foreign key.
   const COMPANY_RESET_TABLES = [
-    'sessions', 'users', 'audit_log', 'bank_reconciliation_items', 'bank_reconciliations',
+    'sessions', 'users', 'audit_log', 'attachments', 'bank_reconciliation_items', 'bank_reconciliations',
     'bill_payment_applications', 'bill_payments',
     'payment_applications', 'payments',
     'credit_memo_applications', 'credit_memos',
@@ -3762,6 +3811,7 @@ export function createService(db) {
         (SELECT COUNT(*) FROM payments) AS payments,
         (SELECT COUNT(*) FROM bill_payments) AS billPayments,
         (SELECT COUNT(*) FROM import_batches) AS importBatches,
+        (SELECT COUNT(*) FROM attachments) AS attachments,
         (SELECT COUNT(*) FROM tax_codes) AS taxCodes,
         (SELECT COUNT(*) FROM accounts) AS accounts,
         (SELECT COUNT(*) FROM payment_terms) AS terms,
@@ -3778,6 +3828,7 @@ export function createService(db) {
       payments: Number(row.payments),
       billPayments: Number(row.billPayments),
       importBatches: Number(row.importBatches),
+      attachments: Number(row.attachments),
       taxCodes: Number(row.taxCodes),
       changedAccounts: Math.abs(Number(row.accounts) - DEFAULT_ACCOUNTS.length),
       changedTerms: Math.abs(Number(row.terms) - DEFAULT_TERMS.length),
@@ -3850,6 +3901,7 @@ export function createService(db) {
       );
     }
 
+    const oldAttachmentFiles = (await all('SELECT stored_name FROM attachments')).map((r) => r.stored_name);
     const conn = await db.getConnection();
     let openingEntryId = null;
     let adminId = null;
@@ -3892,6 +3944,7 @@ export function createService(db) {
     } finally {
       conn.release();
     }
+    await unlinkStoredNames(oldAttachmentFiles);
 
     return {
       company: await getCompany(),
@@ -4477,11 +4530,12 @@ export function createService(db) {
     'company', 'users', 'accounts', 'payment_terms', 'tax_codes', 'customers', 'vendors', 'items', 'doc_counters',
     'journal_entries', 'journal_lines', 'invoices', 'invoice_lines', 'credit_memos', 'credit_memo_lines',
     'credit_memo_applications', 'bills', 'bill_lines', 'payments', 'payment_applications', 'bill_payments',
-    'bill_payment_applications', 'bank_reconciliations', 'bank_reconciliation_items', 'import_batches', 'audit_log',
+    'bill_payment_applications', 'bank_reconciliations', 'bank_reconciliation_items', 'import_batches',
+    'attachments', 'audit_log',
   ];
   const BACKUP_TABLES = BACKUP_INSERT_ORDER.filter((t) => t !== 'company');
   const BACKUP_DELETE_ORDER = [
-    'audit_log', 'bank_reconciliation_items', 'bank_reconciliations', 'import_batches',
+    'audit_log', 'attachments', 'bank_reconciliation_items', 'bank_reconciliations', 'import_batches',
     'bill_payment_applications', 'bill_payments', 'payment_applications', 'payments', 'bill_lines', 'bills',
     'credit_memo_applications', 'credit_memo_lines', 'credit_memos', 'invoice_lines', 'invoices',
     'journal_lines', 'journal_entries', 'doc_counters', 'items', 'vendors', 'customers', 'tax_codes', 'payment_terms',
@@ -4494,7 +4548,7 @@ export function createService(db) {
     const counts = {};
     for (const table of BACKUP_TABLES) {
       const [rows] = await db.query(`SELECT * FROM \`${table}\``);
-      tables[table] = rows;
+      tables[table] = table === 'attachments' ? await backupAttachments(rows) : rows;
       counts[table] = rows.length;
     }
     return {
@@ -4544,6 +4598,33 @@ export function createService(db) {
     const preferredEmail = input.preferredAdminEmail ? normalizeEmail(input.preferredAdminEmail) : '';
     const adminRow = activeAdmins.find((u) => normalizeEmail(u.email) === preferredEmail) || activeAdmins[0];
 
+    // Validate attachment rows and decode their embedded file contents up front,
+    // before anything in the current database is touched.
+    const attachmentFiles = new Map();
+    for (const row of tables.attachments) {
+      if (!isSafeStoredName(row.stored_name)) {
+        throw new AppError(400, 'Backup contains an attachment with an invalid stored file name');
+      }
+      if (!isSupportedEntityType(row.entity_type) || !Number.isInteger(Number(row.entity_id)) || Number(row.entity_id) <= 0) {
+        throw new AppError(400, 'Backup contains an attachment with an invalid entity reference');
+      }
+      if (typeof row._contentBase64 === 'string' && row._contentBase64.length) {
+        const b64 = row._contentBase64.replace(/\s+/g, '');
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+          throw new AppError(400, 'Backup contains an attachment with invalid file data');
+        }
+        const data = Buffer.from(b64, 'base64');
+        if (!data.length) throw new AppError(400, 'Backup contains an attachment with invalid file data');
+        if (data.length > MAX_ATTACHMENT_BYTES) {
+          throw new AppError(400, `Backup contains an attachment larger than the ${formatFileSize(MAX_ATTACHMENT_BYTES)} limit`);
+        }
+        attachmentFiles.set(row.stored_name, data);
+      }
+    }
+    const filesBefore = new Set(await fs.readdir(attachmentsDir).catch(() => []));
+    const restoredStoredNames = new Set(tables.attachments.map((r) => r.stored_name));
+    const writtenFiles = [];
+
     const conn = await db.getConnection();
     let counts = {};
     try {
@@ -4570,6 +4651,15 @@ export function createService(db) {
             let value = row[col];
             if (value === undefined) value = null;
             if (table === 'company' && col === 'id') value = 1;
+            if (table === 'attachments') {
+              if (col === 'filename') value = sanitizeAttachmentName(row.filename);
+              else if (col === 'mime_type') value = normalizeMimeType(row.mime_type);
+              else if (col === 'size_bytes') {
+                value = attachmentFiles.has(row.stored_name)
+                  ? attachmentFiles.get(row.stored_name).length
+                  : Math.max(0, Number(row.size_bytes) || 0);
+              }
+            }
             if (value !== null && jsonColumns.has(col) && typeof value !== 'string') value = JSON.stringify(value);
             values.push(value);
           }
@@ -4583,14 +4673,25 @@ export function createService(db) {
           await conn.query(`INSERT INTO \`${table}\` (${colList}) VALUES ?`, [chunk]);
         }
       }
+      if (attachmentFiles.size) {
+        await fs.mkdir(attachmentsDir, { recursive: true });
+        for (const [name, data] of attachmentFiles) {
+          await fs.writeFile(path.join(attachmentsDir, name), data);
+          if (!filesBefore.has(name)) writtenFiles.push(name);
+        }
+      }
       await conn.commit();
     } catch (err) {
       await conn.rollback().catch(() => {});
+      await unlinkStoredNames(writtenFiles);
       if (err instanceof AppError) throw err;
       throw new AppError(400, `Could not restore backup: ${err.sqlMessage || err.message}`);
     } finally {
       conn.release();
     }
+    // Files from the previous state that the restored backup does not reference
+    // are no longer reachable; delete them after the restore has committed.
+    await unlinkStoredNames([...filesBefore].filter((name) => !restoredStoredNames.has(name)));
 
     const adminLookup = await one(
       "SELECT id FROM users WHERE role = 'admin' AND is_active = 1 AND email = ? LIMIT 1",
@@ -4605,6 +4706,158 @@ export function createService(db) {
     };
   }
 
+  // -------------------------------------------------------------- attachments
+  function toAttachment(row) {
+    return row ? {
+      id: Number(row.id),
+      entityType: row.entity_type,
+      entityId: Number(row.entity_id),
+      filename: row.filename,
+      mimeType: row.mime_type,
+      sizeBytes: Number(row.size_bytes),
+      uploadedBy: row.uploaded_by ? Number(row.uploaded_by) : null,
+      uploadedByName: row.uploaded_by_name || '',
+      createdAt: row.created_at,
+      downloadUrl: `/api/attachments/${Number(row.id)}/download`,
+    } : null;
+  }
+
+  async function requireAttachmentEntity(entityType, entityId) {
+    const type = String(entityType || '');
+    if (!isSupportedEntityType(type)) {
+      throw new AppError(400, `Unsupported attachment entity type: ${type || '(none)'}. Supported: ${ATTACHMENT_ENTITY_TYPES.join(', ')}`);
+    }
+    const id = Number(entityId);
+    if (!Number.isInteger(id) || id <= 0) throw new AppError(400, 'Invalid entity id');
+    const table = ATTACHMENT_ENTITY_TABLE[type];
+    const row = await one(`SELECT id FROM \`${table}\` WHERE id = ?`, [id]);
+    if (!row) throw new AppError(404, `${type.replace(/_/g, ' ')} #${id} was not found`);
+    return { type, id };
+  }
+
+  async function listAttachments(entityType, entityId) {
+    const { type, id } = await requireAttachmentEntity(entityType, entityId);
+    const rows = await all(
+      'SELECT * FROM attachments WHERE entity_type = ? AND entity_id = ? ORDER BY created_at DESC, id DESC',
+      [type, id]
+    );
+    return rows.map(toAttachment);
+  }
+
+  async function getAttachmentRow(id) {
+    const attachmentId = Number(id);
+    if (!Number.isInteger(attachmentId) || attachmentId <= 0) throw new AppError(404, 'Attachment not found');
+    const row = await one('SELECT * FROM attachments WHERE id = ?', [attachmentId]);
+    if (!row) throw new AppError(404, 'Attachment not found');
+    return row;
+  }
+
+  async function uploadAttachment(input = {}, { userId, userName } = {}) {
+    const { type, id } = await requireAttachmentEntity(input.entityType, input.entityId);
+    const filename = sanitizeAttachmentName(input.filename);
+    const mimeType = normalizeMimeType(input.mimeType);
+    let raw = typeof input.dataBase64 === 'string' ? input.dataBase64 : '';
+    raw = raw.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+    if (!raw) throw new AppError(400, 'File data is required (dataBase64)');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(raw) || raw.length % 4 !== 0) {
+      throw new AppError(400, 'File data is not valid base64');
+    }
+    const buffer = Buffer.from(raw, 'base64');
+    if (!buffer.length) throw new AppError(400, 'The attached file is empty');
+    if (buffer.length > MAX_ATTACHMENT_BYTES) {
+      throw new AppError(413, `Attachment is too large — the limit is ${formatFileSize(MAX_ATTACHMENT_BYTES)} per file`);
+    }
+    const [[countRow]] = await db.query(
+      'SELECT COUNT(*) AS n FROM attachments WHERE entity_type = ? AND entity_id = ?',
+      [type, id]
+    );
+    if (Number(countRow.n) >= MAX_ATTACHMENTS_PER_ENTITY) {
+      throw new AppError(400, `An item can have at most ${MAX_ATTACHMENTS_PER_ENTITY} attachments`);
+    }
+    const storedName = `${crypto.randomUUID()}${storedExtension(filename)}`;
+    await fs.mkdir(attachmentsDir, { recursive: true });
+    const filePath = path.join(attachmentsDir, storedName);
+    await fs.writeFile(filePath, buffer);
+    try {
+      const info = await run(
+        `INSERT INTO attachments (entity_type, entity_id, filename, stored_name, mime_type, size_bytes, uploaded_by, uploaded_by_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [type, id, filename, storedName, mimeType, buffer.length, userId ? Number(userId) : null, trimStr(userName, 120)]
+      );
+      return toAttachment(await getAttachmentRow(Number(info.insertId)));
+    } catch (err) {
+      await fs.unlink(filePath).catch(() => {});
+      throw err;
+    }
+  }
+
+  async function getAttachmentFile(id) {
+    const row = await getAttachmentRow(id);
+    if (!isSafeStoredName(row.stored_name)) throw new AppError(404, 'Attachment file not found on the server');
+    let buffer;
+    try {
+      buffer = await fs.readFile(path.join(attachmentsDir, row.stored_name));
+    } catch (err) {
+      if (err && err.code === 'ENOENT') throw new AppError(404, 'Attachment file is missing on the server');
+      throw err;
+    }
+    return {
+      attachment: toAttachment(row),
+      filename: row.filename,
+      mimeType: row.mime_type || 'application/octet-stream',
+      buffer,
+    };
+  }
+
+  async function deleteAttachment(id) {
+    const row = await getAttachmentRow(id);
+    await run('DELETE FROM attachments WHERE id = ?', [row.id]);
+    if (isSafeStoredName(row.stored_name)) {
+      await fs.unlink(path.join(attachmentsDir, row.stored_name)).catch(() => {});
+    }
+    return {
+      deleted: true,
+      id: Number(row.id),
+      filename: row.filename,
+      entityType: row.entity_type,
+      entityId: Number(row.entity_id),
+    };
+  }
+
+  async function backupAttachments(rows) {
+    const out = [];
+    for (const row of rows) {
+      const copy = { ...row };
+      if (isSafeStoredName(row.stored_name)) {
+        try {
+          copy._contentBase64 = (await fs.readFile(path.join(attachmentsDir, row.stored_name))).toString('base64');
+        } catch { /* file missing: keep metadata only */ }
+      }
+      out.push(copy);
+    }
+    return out;
+  }
+
+  async function unlinkStoredNames(names) {
+    for (const name of names) {
+      if (isSafeStoredName(name)) await fs.unlink(path.join(attachmentsDir, name)).catch(() => {});
+    }
+  }
+
+  /** Remove every attachment row for an entity and delete its stored files. */
+  async function deleteAttachmentsFor(entityType, entityId) {
+    const id = Number(entityId);
+    if (!Number.isInteger(id) || id <= 0) return 0;
+    const rows = await all(
+      'SELECT id, stored_name FROM attachments WHERE entity_type = ? AND entity_id = ?',
+      [entityType, id]
+    );
+    if (!rows.length) return 0;
+    await run('DELETE FROM attachments WHERE entity_type = ? AND entity_id = ?', [entityType, id]);
+    await unlinkStoredNames(rows.map((r) => r.stored_name));
+    return rows.length;
+  }
+
   function meta() {
     return { accountTypes: ACCOUNT_TYPES, itemTypes: ITEM_TYPES, paymentMethods: PAYMENT_METHODS, roles: ROLES };
   }
@@ -4617,6 +4870,7 @@ export function createService(db) {
     recordAudit, listAuditLog,
     reconciliationPreview, completeReconciliation, listReconciliations, deleteReconciliation,
     exportBackup, restoreBackup,
+    listAttachments, uploadAttachment, getAttachmentFile, deleteAttachment,
     listAccounts, getAccount, createAccount, updateAccount, deleteAccount,
     listEntries, getEntry, createEntry, voidEntry, deleteEntry,
     trialBalance, generalLedger, dashboard, meta,

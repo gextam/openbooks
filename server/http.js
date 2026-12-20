@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from './service.js';
 import { SESSION_COOKIE, SESSION_TTL_DAYS, roleLabel } from './auth.js';
+import { MAX_ATTACHMENT_BYTES } from './attachments.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -17,6 +18,17 @@ const MIME = {
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
+// A 5 MB attachment is ~6.7 MB once base64-encoded inside JSON.
+const ATTACHMENT_BODY_LIMIT = Math.ceil(MAX_ATTACHMENT_BYTES * 4 / 3) + 128 * 1024;
+const RESTORE_BODY_LIMIT = 100 * 1024 * 1024;
+
+/** RFC 6266 Content-Disposition value with an ASCII fallback and UTF-8 filename*. */
+function contentDispositionValue(filename) {
+  const clean = String(filename || 'download.bin').replace(/[\r\n]/g, '');
+  const ascii = clean.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download.bin';
+  const encoded = encodeURIComponent(clean).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
 
 function sendJson(res, status, data, cookies = []) {
   const body = JSON.stringify(data);
@@ -153,14 +165,14 @@ const AUDIT_ENTITY_BY_SEGMENT = {
   accounts: 'account', terms: 'payment_term', 'tax-codes': 'tax_code', customers: 'customer',
   vendors: 'vendor', items: 'item', invoices: 'invoice', 'credit-memos': 'credit_memo',
   bills: 'bill', payments: 'payment', 'bill-payments': 'bill_payment', users: 'user',
-  reconciliations: 'reconciliation', journal: 'journal_entry',
+  reconciliations: 'reconciliation', journal: 'journal_entry', attachments: 'attachment',
 };
 const AUDIT_ACTION_BY_METHOD = { POST: 'create', PUT: 'update', PATCH: 'update', DELETE: 'delete' };
 const AUDIT_LABELS = {
   account: 'account', payment_term: 'payment term', tax_code: 'tax code', customer: 'customer',
   vendor: 'vendor', item: 'item', invoice: 'invoice', credit_memo: 'credit memo', bill: 'bill',
   payment: 'customer payment', bill_payment: 'bill payment', user: 'user',
-  journal_entry: 'journal entry', reconciliation: 'reconciliation',
+  journal_entry: 'journal entry', reconciliation: 'reconciliation', attachment: 'attachment',
 };
 const AUDIT_VERBS = { create: 'Created', update: 'Updated', delete: 'Deleted', apply: 'Applied', void: 'Voided' };
 
@@ -169,6 +181,7 @@ function sanitizeAuditObject(obj) {
   for (const [key, value] of Object.entries(obj)) {
     if (/password/i.test(key)) out[key] = '[redacted]';
     else if (key === 'content' && typeof value === 'string') out[key] = `[${value.length} chars]`;
+    else if (key === 'dataBase64' && typeof value === 'string') out[key] = `[base64: ${value.length} chars]`;
     else if (key === 'backup') out[key] = '[backup file]';
     else if (Array.isArray(value)) out[key] = `[${value.length} items]`;
     else if (value && typeof value === 'object') out[key] = sanitizeAuditObject(value);
@@ -215,6 +228,19 @@ function describeAudit({ method, pathname, params, body, result, sessionUser }) 
     return make('update', 'company', 1, `Updated company settings${result?.name ? ` — ${result.name}` : ''}`);
   }
   if (pathname === '/api/backup/restore') return make('restore', 'backup', '', 'Restored data from a backup file');
+  if (pathname === '/api/attachments' && method === 'POST') {
+    const a = result || {};
+    const entity = String(a.entityType || body?.entityType || '').replace(/_/g, ' ');
+    const entityId = a.entityId ?? body?.entityId ?? '';
+    return make('create', 'attachment', a.id ?? '', `Attached ${a.filename || body?.filename || 'file'} to ${entity} #${entityId}`.trim());
+  }
+  const attachmentMatch = pathname.match(/^\/api\/attachments\/(\d+)$/);
+  if (attachmentMatch && method === 'DELETE') {
+    const entity = String(result?.entityType || '').replace(/_/g, ' ');
+    const suffix = entity ? ` from ${entity} #${result?.entityId ?? ''}` : '';
+    return make('delete', 'attachment', attachmentMatch[1],
+      `Removed attachment ${result?.filename ? `"${result.filename}"` : `#${attachmentMatch[1]}`}${suffix}`);
+  }
   if (pathname === '/api/journal' && method === 'POST') {
     const no = result?.entryNo ?? result?.id ?? '';
     return make('create', 'journal_entry', result?.id ?? '', `Posted journal entry #${no}${result?.memo ? ` — ${result.memo}` : ''}`);
@@ -496,6 +522,24 @@ export function createServer({ service, publicDir }) {
     return { restored: result.restored, user: result.admin };
   });
 
+  // --- SP6: attachments (receipts, bills, contracts — stored on the server)
+  route('GET', '/api/attachments', async ({ query }) => ({
+    attachments: await service.listAttachments(query.get('entityType'), query.get('entityId')),
+  }));
+  route('POST', '/api/attachments', async ({ body, user }) =>
+    service.uploadAttachment(body || {}, { userId: user.id, userName: user.name }));
+  route('GET', '/api/attachments/:id/download', async ({ params }) => {
+    const file = await service.getAttachmentFile(params.id);
+    return {
+      file: {
+        filename: file.filename,
+        contentType: file.mimeType,
+        buffer: file.buffer,
+      },
+    };
+  });
+  route('DELETE', '/api/attachments/:id', async ({ params }) => service.deleteAttachment(params.id));
+
   const publicRoot = path.resolve(publicDir);
 
   async function serveStatic(req, res, pathname) {
@@ -591,7 +635,9 @@ export function createServer({ service, publicDir }) {
         }
       }
 
-      const bodyLimit = url.pathname === '/api/backup/restore' ? 25 * 1024 * 1024 : MAX_BODY_BYTES;
+      let bodyLimit = MAX_BODY_BYTES;
+      if (url.pathname === '/api/backup/restore') bodyLimit = RESTORE_BODY_LIMIT;
+      else if (req.method === 'POST' && url.pathname === '/api/attachments') bodyLimit = ATTACHMENT_BODY_LIMIT;
       const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJsonBody(req, bodyLimit) : undefined;
       const result = await matchedRoute.handler({
         params, query: url.searchParams, body, req, res, user, token, setCookie,
@@ -618,10 +664,9 @@ export function createServer({ service, publicDir }) {
 
       if (result && typeof result === 'object' && typeof result.csv === 'string') {
         const csv = result.csv;
-        const filename = String(result.filename || 'report.csv').replace(/["\\\r\n]/g, '');
         const headers = {
           'Content-Type': 'text/csv; charset=utf-8',
-          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Disposition': contentDispositionValue(result.filename || 'report.csv'),
           'Content-Length': Buffer.byteLength(csv),
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
@@ -630,19 +675,21 @@ export function createServer({ service, publicDir }) {
         res.writeHead(200, headers);
         return res.end(csv);
       }
-      if (result && typeof result === 'object' && result.file && typeof result.file.body === 'string') {
+      if (result && typeof result === 'object' && result.file
+          && (typeof result.file.body === 'string' || Buffer.isBuffer(result.file.buffer))) {
         const file = result.file;
-        const filename = String(file.filename || 'download.bin').replace(/["\\\r\n]/g, '');
+        const payload = Buffer.isBuffer(file.buffer) ? file.buffer : Buffer.from(file.body);
         const headers = {
           'Content-Type': file.contentType || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename="${filename}"`,
-          'Content-Length': Buffer.byteLength(file.body),
+          'Content-Disposition': contentDispositionValue(file.filename || 'download.bin'),
+          'Content-Length': payload.length,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
         };
         if (cookies.length) headers['Set-Cookie'] = cookies;
         res.writeHead(200, headers);
-        return res.end(file.body);
+        return res.end(payload);
       }
       return sendJson(res, 200, result ?? { ok: true }, cookies);
     } catch (err) {

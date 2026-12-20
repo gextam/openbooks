@@ -18,7 +18,7 @@ const isAppError = (status, pattern) => (err) =>
   err instanceof AppError && err.status === status && (!pattern || pattern.test(err.message));
 
 const TABLES = [
-  'audit_log', 'bank_reconciliation_items', 'bank_reconciliations', 'sessions', 'users', 'import_batches',
+  'audit_log', 'attachments', 'bank_reconciliation_items', 'bank_reconciliations', 'sessions', 'users', 'import_batches',
   'bill_payment_applications', 'bill_payments', 'payment_applications', 'payments',
   'credit_memo_applications', 'credit_memos', 'bills', 'invoices', 'doc_counters',
   'items', 'customers', 'vendors', 'tax_codes', 'payment_terms',

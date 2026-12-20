@@ -17,7 +17,7 @@ try {
   console.error(err.message);
   process.exit(1);
 }
-const service = createService(db);
+const service = createService(db, { dataDir: config.dataDir });
 const server = createServer({ service, publicDir: path.join(__dirname, '..', 'public') });
 
 const port = Number(process.env.PORT || 4317);

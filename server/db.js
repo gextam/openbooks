@@ -20,6 +20,7 @@ export function loadConfig(configPath = process.env.LEDGERLITE_CONFIG || DEFAULT
   const m = fileConfig.mysql || {};
   const env = process.env;
   return {
+    dataDir: env.OPENBOOKS_DATA_DIR || env.LEDGERLITE_DATA_DIR || path.join(__dirname, '..', 'data'),
     mysql: {
       host: env.LEDGERLITE_MYSQL_HOST || m.host || '127.0.0.1',
       port: Number(env.LEDGERLITE_MYSQL_PORT || m.port || 3306),
@@ -439,6 +440,22 @@ const SCHEMA = [
     UNIQUE KEY uq_recon_item_line (journal_line_id),
     CONSTRAINT fk_recon_items_recon FOREIGN KEY (reconciliation_id) REFERENCES bank_reconciliations(id) ON DELETE CASCADE,
     CONSTRAINT fk_recon_items_line FOREIGN KEY (journal_line_id) REFERENCES journal_lines(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // ------------------------------------------------ SP6: file attachments
+  `CREATE TABLE IF NOT EXISTS attachments (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    entity_type VARCHAR(40) NOT NULL,
+    entity_id INT UNSIGNED NOT NULL,
+    filename VARCHAR(200) NOT NULL,
+    stored_name VARCHAR(120) NOT NULL,
+    mime_type VARCHAR(120) NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes INT UNSIGNED NOT NULL DEFAULT 0,
+    uploaded_by INT UNSIGNED NULL,
+    uploaded_by_name VARCHAR(120) NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_attachments_entity (entity_type, entity_id),
+    UNIQUE KEY uq_attachments_stored (stored_name)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ];
 

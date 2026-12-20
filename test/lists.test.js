@@ -15,6 +15,7 @@ after(async () => {
 });
 
 async function reset() {
+  await db.query('DELETE FROM attachments');
   await db.query('DELETE FROM audit_log');
   await db.query('DELETE FROM bank_reconciliation_items');
   await db.query('DELETE FROM bank_reconciliations');

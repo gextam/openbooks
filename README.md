@@ -21,12 +21,12 @@ zero-framework Node.js server backed by **MySQL**, with a vanilla JS single-page
 | **SP3** | **Transactions** | Invoices, sales receipts, bills, bill payments, customer payments, credit memos — each posts double-entry journals automatically | ✅ **Done** |
 | **SP4** | **Financial reports** | Profit & Loss, Balance Sheet, A/R & A/P aging, cash-flow summary, CSV export | ✅ **Done** |
 | **SP5** | **QuickBooks import** | Import existing installations: IIF files (QuickBooks Desktop exports), QBO-style CSV exports (lists + transactions), column mapping, dry-run preview, validation, duplicate handling | ✅ **Done** |
-| **SP6** | **Banking & polish** | Bank reconciliation, audit trail & voiding, backup & restore — ✅ delivered; attachments, multi-company — ⬜ planned | 🟡 **Partial** |
+| **SP6** | **Banking & polish** | Bank reconciliation, audit trail & voiding, backup & restore, file attachments — ✅ delivered; multi-company — ⬜ planned | 🟡 **Partial** |
 
-> SP6 has been delivered in slices: **bank reconciliation, audit trail/voiding and backup & restore** are
-> live (see the SP6 section below). Attachments and multi-company remain on the roadmap. Delivered
-> ahead of SP6: the **start page** (two links: set up a new company, or import existing QuickBooks data)
-> and the **new-company setup wizard** with its administrator account.
+> SP6 has been delivered in slices: **bank reconciliation, audit trail/voiding, backup & restore and
+> file attachments** are live (see the SP6 section below). Multi-company remains on the roadmap.
+> Delivered ahead of SP6: the **start page** (two links: set up a new company, or import existing
+> QuickBooks data) and the **new-company setup wizard** with its administrator account.
 
 ---
 
@@ -313,10 +313,10 @@ account** screen the first time someone opens them (works only while the `users`
 
 | Role | Can do |
 |------|--------|
-| **Admin** | Everything: all books, reports, import, accounting settings, company profile, bank reconciliation, audit log, **backup & restore**, **Users & Roles**, and creating/replacing a company |
-| **Accountant** | All books, reports, import, accounting settings (terms, tax codes, accounts, company profile), bank reconciliation and the **audit log** — no user management, no company setup, no backup/restore |
-| **Bookkeeper** | Day-to-day lists (customers, vendors, items), journal (post, void and delete manual entries), invoices/credit memos, bills, payments, import and bank reconciliation — no accounts/settings/company changes, no audit log, no user management or backup |
-| **Viewer** | Read-only: all books and reports, dry-run import preview and reconciliation preview; no create/edit/delete, no settings/audit/users tabs, no backup |
+| **Admin** | Everything: all books, reports, import, accounting settings, company profile, bank reconciliation, file attachments, audit log, **backup & restore**, **Users & Roles**, and creating/replacing a company |
+| **Accountant** | All books, reports, import, accounting settings (terms, tax codes, accounts, company profile), bank reconciliation, file attachments and the **audit log** — no user management, no company setup, no backup/restore |
+| **Bookkeeper** | Day-to-day lists (customers, vendors, items), journal (post, void and delete manual entries), invoices/credit memos, bills, payments, import, file attachments and bank reconciliation — no accounts/settings/company changes, no audit log, no user management or backup |
+| **Viewer** | Read-only: all books and reports, dry-run import preview, reconciliation preview, view/download attachments; no create/edit/delete, no settings/audit/users tabs, no backup |
 
 Role permissions are enforced server-side in `server/http.js` (HTTP 401 when signed out, 403 when
 the role may not perform the action) and reflected in the UI (navigation tabs are hidden per role,
@@ -363,10 +363,10 @@ lives in `/home/terrawire/public_html/openbooks` on the server.
 
 ---
 
-## SP6 — Banking & audit core (delivered)
+## SP6 — Banking, audit & attachments (delivered)
 
-The first SP6 slice adds bank reconciliation, an audit trail with journal voiding, and admin-only
-backup & restore. Attachments and multi-company remain planned.
+SP6 adds bank reconciliation, an audit trail with journal voiding, admin-only backup & restore, and
+file attachments. Multi-company remains planned.
 
 ### Bank reconciliation
 - Reconcile any active **bank** account (asset account with detail type Bank, e.g. Checking/Savings)
@@ -390,8 +390,9 @@ backup & restore. Attachments and multi-company remain planned.
 - `audit_log` records every successful mutating API call with a snapshot of the acting user
   (id/name/email), action, entity type/id, human-readable summary, timestamp and sanitized details
   (passwords are stored as `[redacted]`, import file contents as `[N chars]`, backup payloads as
-  `[backup file]`). Login, logout, password changes, user management, company setup, imports,
-  reconciliation and backup restore are all included; read-only previews are not.
+  `[backup file]`, attachment base64 as `[base64: N chars]`). Login, logout, password changes, user
+  management, company setup, imports, reconciliation, attachments and backup restore are all
+  included; read-only previews, listing and downloads are not.
 - **Audit Log tab** (Admin and Accountant only): newest-first list with a search box, filterable via
   `GET /api/audit-log?action=&entityType=&limit=&offset=`.
 - **Voiding journal entries**: manual journal entries can be voided from the Journal tab (or
@@ -403,18 +404,48 @@ backup & restore. Attachments and multi-company remain planned.
     or reverse the source document instead.
   - Un-voided manual entries can still be deleted as before.
 
+### File attachments
+- Attach receipts, bills, contracts and other supporting files to **journal entries, invoices,
+  credit memos, bills, payments, bill payments, customers, vendors and items**.
+- Files are stored on the server's disk under the data directory (`data/attachments/<uuid><ext>`,
+  configurable via `OPENBOOKS_DATA_DIR` / `LEDGERLITE_DATA_DIR`); metadata lives in the `attachments`
+  table. Display names are sanitized (path components and control characters stripped), MIME types
+  normalized (anything malformed becomes `application/octet-stream`), and files are always served
+  as downloads with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and a
+  `default-src 'none'; sandbox` CSP.
+- Limits: **5 MB per file**, **20 attachments per item**. Content is sent as base64 JSON
+  (`dataBase64`, optional `data:` URL prefix accepted); the upload route allows request bodies up to
+  ~6.8 MB. Validation errors: 400 (unsupported entity type, invalid id, missing/empty/invalid base64,
+  attachment limit reached), 404 (entity or attachment not found), 413 (file larger than 5 MB).
+- **Permissions**: every signed-in role can list and download attachments; Admin, Accountant and
+  Bookkeeper can upload and remove them; Viewer is read-only.
+- **UI**: an **Attachments** button on each journal entry and in the invoice, credit memo, bill,
+  payment and bill-payment view dialogs, plus **Files** actions on customers, vendors and items. The
+  dialog lists attachments with size, uploader, timestamp and a Remove action; writable roles get a
+  multi-file picker and Upload button (client-side 5 MB / non-empty checks).
+- Uploading and removing are audit-logged (file content is stored in details as
+  `[base64: N chars]`). Removing an entity deletes its attachments and files; replacing the company
+  wipes all attachments and their files; orphaned files from the previous state are removed after
+  a backup restore commits.
+- Backups embed attachment contents as `_contentBase64` and restore them (the restore body limit is
+  now 100 MB so backups with attachments fit). Invalid attachment rows in a backup (unsafe stored
+  name, unsupported entity type/entity id, bad base64, file over 5 MB) are rejected with 400 before
+  the database is changed; restored rows get sanitized file names, normalized MIME types and
+  recomputed sizes.
+
 ### Backup & restore (Admin only)
 - `GET /api/backup/export` downloads `openbooks-backup-<UTC timestamp>.json`: format
   `openbooks-backup`, version `1`, `exportedAt`, the `company` row, every business table (accounts,
-  journal, lists, transactions, counters, import batches, reconciliations, audit log) plus `users`
-  (including scrypt password hashes so restored users keep their passwords). Sessions are not exported.
+  journal, lists, transactions, counters, import batches, reconciliations, attachments with file
+  contents, audit log) plus `users` (including scrypt password hashes so restored users keep their
+  passwords). Sessions are not exported.
 - `POST /api/backup/restore` with `{ backup, confirm: true }` validates the file and replaces the whole
   database in **one transaction** (child-first deletes, parent-first inserts, column-whitelisted rows).
   The backup must contain at least one active administrator; a fresh session is issued for the restored
   admin (preferring the acting admin's email) so the caller stays signed in, and all old sessions are
   cleared. The restore itself is appended to the restored audit log.
 - **Settings → Backup & restore** (Admin): download button plus "Restore from backup…" file picker with
-  a confirmation prompt. `POST /api/backup/restore` accepts request bodies up to 25 MB.
+  a confirmation prompt. `POST /api/backup/restore` accepts request bodies up to 100 MB.
 
 **SP6 API additions**
 
@@ -428,6 +459,10 @@ backup & restore. Attachments and multi-company remain planned.
 | GET | `/api/audit-log?action=&entityType=&limit=&offset=` | Audit entries, newest first (Admin/Accountant) → `{ total, entries }` |
 | GET | `/api/backup/export` | Download full JSON backup (Admin only) |
 | POST | `/api/backup/restore` | Restore a backup (Admin only): `{ backup, confirm: true }` → `{ restored, user }` + new session cookie |
+| GET | `/api/attachments?entityType=&entityId=` | List attachments for an entity (all roles) → `{ attachments }` |
+| POST | `/api/attachments` | Upload `{ entityType, entityId, filename, mimeType?, dataBase64 }` (Admin/Accountant/Bookkeeper; 5 MB limit) → attachment |
+| GET | `/api/attachments/:id/download` | Download the file (all roles) with attachment headers |
+| DELETE | `/api/attachments/:id` | Remove an attachment and its stored file (Admin/Accountant/Bookkeeper) |
 
 ---
 
@@ -448,6 +483,10 @@ LEDGERLITE_MYSQL_HOST, LEDGERLITE_MYSQL_PORT, LEDGERLITE_MYSQL_USER,
 LEDGERLITE_MYSQL_PASSWORD, LEDGERLITE_MYSQL_DATABASE
 ```
 
+Attachment files are stored under `data/attachments/` in the project folder by default; set
+`OPENBOOKS_DATA_DIR` (or `LEDGERLITE_DATA_DIR`) to store them elsewhere. The directory must be
+writable by the Node process. `data/` is excluded from git.
+
 Run the test suite (uses the separate `ledgerlite_test` database — the live database is
 never touched):
 
@@ -467,8 +506,9 @@ ledgerlite/
 │  ├─ db.js             connection pool, schema DDL, default chart seeding
 │  ├─ auth.js           password hashing (scrypt), session tokens, role definitions and policy helpers (pure)
 │  ├─ import.js         QuickBooks import helpers: CSV/IIF parsers, header mapping, type mapping, value parsers (pure)
-│  ├─ service.js        accounting engine: accounts, journal (+voiding), reports (incl. SP4 statements + CSV), dashboard, lists, transactions, QuickBooks import, company setup, users/roles/sessions, audit trail, bank reconciliation, backup/restore
-│  └─ http.js           tiny router + JSON API + static file serving, cookie sessions, role-based route authorization and audit middleware
+│  ├─ attachments.js    attachment helpers: entity types, file-name/MIME sanitizers, stored-name safety, size formatting (pure)
+│  ├─ service.js        accounting engine: accounts, journal (+voiding), reports (incl. SP4 statements + CSV), dashboard, lists, transactions, QuickBooks import, company setup, users/roles/sessions, audit trail, bank reconciliation, attachments, backup/restore
+│  └─ http.js           tiny router + JSON API + static file serving, cookie sessions, role-based route authorization, audit middleware, binary file downloads
 ├─ public/
 │  ├─ index.html        app shell + dialogs (account, list, transaction, user, password)
 │  ├─ styles.css        styling
@@ -481,7 +521,8 @@ ledgerlite/
    ├─ import.test.js    node:test suite: IIF/CSV parsing, mapping, preview, commit, duplicates (SP5)
    ├─ setup.test.js     node:test suite: new-company setup, data reset, opening balances, admin creation
    ├─ auth.test.js      node:test suite: password/session helpers, user management, bootstrap, HTTP auth & role permissions
-   └─ sp6.test.js       node:test suite: journal voiding, audit trail, bank reconciliation, backup & restore (SP6)
+   ├─ sp6.test.js       node:test suite: journal voiding, audit trail, bank reconciliation, backup & restore (SP6)
+   └─ attachments.test.js  node:test suite: attachment helpers, upload/download/delete, limits, cleanup, backup & restore, HTTP roles (SP6)
 ```
 
 ## Data model
@@ -513,6 +554,7 @@ ledgerlite/
 - `audit_log` — user_id, user_name, user_email (snapshot), action, entity_type, entity_id, summary, details JSON, created_at
 - `bank_reconciliations` — account_id (bank account), statement_date, statement_balance, beginning_balance (cents), status (`completed`), created_by, completed_by, completed_at
 - `bank_reconciliation_items` — reconciliation_id, journal_line_id (unique — a bank line can be cleared once; cascade deletes)
+- `attachments` — entity_type (`journal_entry` | `invoice` | `credit_memo` | `bill` | `payment` | `bill_payment` | `customer` | `vendor` | `item`), entity_id, filename (sanitized display name), stored_name (random UUID + extension, unique, file under `data/attachments/`), mime_type, size_bytes, uploaded_by, uploaded_by_name (snapshot), created_at; rows/files are removed when the entity is deleted, on company reset, or when replaced by a backup restore
 
 ## API
 
